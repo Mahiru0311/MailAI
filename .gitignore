@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------------------
+# macOS
+# ---------------------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+
+# ---------------------------------------------------------------------------
+# Xcode / 构建产物
+# ---------------------------------------------------------------------------
+build/
+DerivedData/
+*.moved-aside
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Xcode 用户级数据（个人窗口/断点等，不应入库）
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+**/*.xcodeproj/project.xcworkspace/xcuserdata/
+**/*.xcodeproj/xcuserdata/
+**/*.xcworkspace/xcuserdata/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+Package.resolved
+
+# CocoaPods / Carthage（如未来引入）
+Pods/
+Carthage/Build/
+
+# ---------------------------------------------------------------------------
+# 工具 / 日志 / 临时文件
+# ---------------------------------------------------------------------------
+*.log
+*.tmp
+.idea/
+*.swp
+
+# 编辑器 / 工具本地数据
+.claude/
+.vscode/
+
+# ---------------------------------------------------------------------------
+# 机密信息（务必不要提交真实邮箱授权码 / API Key）
+# ---------------------------------------------------------------------------
+Secrets.xcconfig
+*.secrets
+.env

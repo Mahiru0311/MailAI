@@ -1,0 +1,110 @@
+name: MailAI
+options:
+  bundleIdPrefix: com.mailai
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ALWAYS_SEARCH_USER_PATHS: NO
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    INFOPLIST_KEY_CFBundleDisplayName: MailAI
+    INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.productivity"
+
+targets:
+  MailAI:
+    type: application
+    platform: iOS
+    sources:
+      - path: MailAI
+        excludes:
+          - "**/.DS_Store"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mailai.app
+        PRODUCT_NAME: MailAI
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_FILE: MailAI/Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: 1.0.0
+        CODE_SIGN_ENTITLEMENTS: MailAI/Resources/MailAI.entitlements
+        ENABLE_TESTABILITY: YES
+    entitlements:
+      path: MailAI/Resources/MailAI.entitlements
+      properties:
+        com.apple.developer.applesignin:
+          - Default
+        com.apple.security.application-groups:
+          - group.com.mailai.app
+    dependencies:
+      - target: MailAIWidgets
+
+  MailAIWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: MailAIWidgets
+        excludes:
+          - "**/.DS_Store"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mailai.app.widgets
+        PRODUCT_NAME: MailAIWidgets
+        INFOPLIST_FILE: MailAIWidgets/Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: 1.0.0
+        SKIP_INSTALL: YES
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_ENTITLEMENTS: MailAI/Resources/MailAI.entitlements
+
+  MailAITests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: MailAITests
+        excludes:
+          - "**/.DS_Store"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mailai.app.tests
+        PRODUCT_NAME: MailAITests
+        INFOPLIST_FILE: MailAITests/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: 1.0.0
+        SWIFT_VERSION: "5.0"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MailAI.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MailAI"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: MailAI
+
+schemes:
+  MailAI:
+    build:
+      targets:
+        MailAI: all
+        MailAIWidgets: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - MailAITests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
