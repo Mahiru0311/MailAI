@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="MailAI/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024@1x.png" width="120" alt="MailAI App Icon" />
+
 # 📬 MailAI
 
 **接入大模型的智能邮件管理 App（iOS 17+）**
@@ -9,11 +11,31 @@
 ![Platform](https://img.shields.io/badge/platform-iOS%2017%2B-blue)
 ![Swift](https://img.shields.io/badge/Swift-5.9-orange)
 ![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-1575F9)
+![Xcode](https://img.shields.io/badge/Xcode-15%2B-147EFB)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 </div>
 
 ---
+
+## 📑 目录
+
+- [项目亮点](#-项目亮点)
+- [功能特性](#-功能特性)
+- [多 LLM 接入](#-多-llm-接入)
+- [技术栈](#-技术栈)
+- [项目结构](#-项目结构)
+- [构建与运行](#-构建与运行)
+- [隐私设计](#-隐私设计)
+- [测试](#-测试)
+- [许可证](#-许可证)
+
+## 💡 项目亮点
+
+- **多 LLM 可插拔架构** —— OpenAI / Anthropic / 本地规则引擎通过统一 `Provider` 抽象接入，一处切换，全功能复用。
+- **自研 IMAP/SMTP 客户端** —— 直接基于 `Network.framework` 实现 TLS/STARTTLS 协议栈，无第三方邮件库依赖；用线程安全的续体守卫处理并发回调。
+- **隐私优先的端侧 AI** —— 智能分类、语义检索、附件 OCR 默认在设备本地完成，邮件数据不出设备；仅在用户主动选择云端 Provider 时才上传必要文本。
+- **零编译警告 + 单元测试覆盖** —— 通过 Swift 6 并发检查，核心模型与解析逻辑均有测试保障。
 
 ## ✨ 功能特性
 
