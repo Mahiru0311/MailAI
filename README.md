@@ -8,11 +8,14 @@
 
 支持 IMAP/SMTP 收发邮件，并用 LLM 完成 _智能待办提取 · 邮件摘要 · 多语言翻译 · 时间胶囊回顾 · 语义搜索_。
 
+[![CI](https://github.com/xiaweiyi713/MailAI/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaweiyi713/MailAI/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/platform-iOS%2017%2B-blue)
 ![Swift](https://img.shields.io/badge/Swift-5.9-orange)
 ![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-1575F9)
 ![Xcode](https://img.shields.io/badge/Xcode-15%2B-147EFB)
 ![License](https://img.shields.io/badge/license-MIT-green)
+
+[English](README.en.md) · **简体中文**
 
 </div>
 
