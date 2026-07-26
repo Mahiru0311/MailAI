@@ -4,18 +4,11 @@ import os.log
 
 // MARK: - IMAP 邮件服务（完整版）
 
-private let logger = Logger(subsystem: "com.mailai.app", category: "IMAP")
-
-// NSLog 风格的日志函数，确保输出到系统日志
-private let osLogger = OSLog(subsystem: "com.mailai.app", category: "IMAP")
-
 func imapLog(_ message: String) {
-    // 使用多种方式输出日志
+    // 仅调试构建输出：日志包含邮件主题/正文片段，不能进入 Release 的系统日志
+    #if DEBUG
     NSLog("[IMAP] %@", message)
-    os_log("[IMAP] %{public}s", log: osLogger, type: .default, message)
-    // 输出到 stderr，确保能在控制台看到
-    fflush(stdout)
-    FileHandle.standardError.write((("[IMAP] " + message + "\n").data(using: .utf8)!))
+    #endif
 }
 
 @MainActor
@@ -101,12 +94,8 @@ class IMAPEmailService: ObservableObject {
 
         imapLog("Login Response: \(loginResponse.prefix(500))")
 
-        // 检查登录响应
-        if loginResponse.contains("NO") {
-            throw IMAPError.authenticationFailed
-        }
-
-        if !loginResponse.contains("OK") {
+        // 检查登录响应（按 tagged 行判定，避免把正文/能力列表里的 NO/OK 误当结果）
+        guard isTaggedOK(loginResponse) else {
             throw IMAPError.authenticationFailed
         }
 
@@ -207,9 +196,9 @@ class IMAPEmailService: ObservableObject {
         for folderName in possibleNames {
             imapLog("selectFolder: 尝试文件夹名称: \(folderName)")
             do {
-                let response = try await socket!.sendCommand("SELECT \(encodeIMAPString(folderName))")
+                let response = try await socket!.sendCommand("SELECT \(encodeIMAPString(wireFolderName(folderName)))")
                 imapLog("selectFolder 响应 (\(folderName)): \(response.prefix(300))")
-                if response.contains("OK") {
+                if isTaggedOK(response) {
                     imapLog("selectFolder: 成功选择 \(folderName)")
                     currentFolder = folderName
                     parseFolderStatus(response)
@@ -247,24 +236,26 @@ class IMAPEmailService: ObservableObject {
         }
     }
 
-    /// 解析文件夹列表
-    private func parseFolderList(_ response: String) -> [EmailFolder] {
+    /// 解析文件夹列表。
+    /// LIST 行格式：`* LIST (\flags) "/" "邮箱名"`——邮箱名是最后一个引号串，
+    /// 取第一个引号串会拿到分隔符 "/"；中文邮箱名还需 modified UTF-7 解码。
+    nonisolated func parseFolderList(_ response: String) -> [EmailFolder] {
         var folders: [EmailFolder] = []
         let lines = response.components(separatedBy: "\r\n")
 
-        for line in lines {
-            // 匹配格式: * LIST (...) "folder_name"
-            if line.contains("\"") && !line.contains("NOSELECT") {
-                // 提取文件夹名称 - 查找最后一个 "..." 之后的内容
-                if let lastQuoteRange = line.range(of: "\"", options: .regularExpression, range: nil, locale: nil) {
-                    let afterLastQuote = String(line[lastQuoteRange.upperBound...])
-                    if let endQuoteIdx = afterLastQuote.firstIndex(of: "\"") {
-                        let folderName = String(afterLastQuote[..<endQuoteIdx])
-                        if let folder = EmailFolder.fromIMAPName(folderName) {
-                            folders.append(folder)
-                        }
-                    }
-                }
+        let quotedPattern = #""((?:[^"\\]|\\.)*)""#
+        guard let regex = try? NSRegularExpression(pattern: quotedPattern) else { return folders }
+
+        for line in lines where line.hasPrefix("* LIST") && !line.uppercased().contains("NOSELECT") {
+            let ns = line as NSString
+            let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+            guard let last = matches.last else { continue }
+            var folderName = ns.substring(with: last.range(at: 1))
+            if folderName.contains("&") {
+                folderName = Self.decodeModifiedUTF7(folderName)
+            }
+            if let folder = EmailFolder.fromIMAPName(folderName), !folders.contains(folder) {
+                folders.append(folder)
             }
         }
 
@@ -274,6 +265,81 @@ class IMAPEmailService: ObservableObject {
         }
 
         return folders
+    }
+
+    // MARK: - IMAP modified UTF-7（RFC 3501 5.1.3）
+    // 163/126 等服务商的中文文件夹在服务器上以 modified UTF-7 存储（如 "&XfJT0ZAB-"），
+    // 发送 SELECT/COPY/STATUS 时必须编码，解析 LIST 时必须解码，否则中文文件夹全部失效。
+
+    nonisolated static func encodeModifiedUTF7(_ name: String) -> String {
+        var out = ""
+        var pending: [UInt8] = []
+
+        func flush() {
+            guard !pending.isEmpty else { return }
+            var b64 = Data(pending).base64EncodedString().replacingOccurrences(of: "/", with: ",")
+            while b64.hasSuffix("=") { b64.removeLast() }
+            out += "&\(b64)-"
+            pending.removeAll()
+        }
+
+        for scalar in name.unicodeScalars {
+            if scalar.value >= 0x20 && scalar.value <= 0x7E {
+                flush()
+                if scalar == "&" {
+                    out += "&-"
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            } else {
+                for unit in String(scalar).utf16 {
+                    pending.append(UInt8(unit >> 8))
+                    pending.append(UInt8(unit & 0xFF))
+                }
+            }
+        }
+        flush()
+        return out
+    }
+
+    nonisolated static func decodeModifiedUTF7(_ name: String) -> String {
+        var out = ""
+        var iterator = name.makeIterator()
+        while let ch = iterator.next() {
+            guard ch == "&" else {
+                out.append(ch)
+                continue
+            }
+            var b64 = ""
+            var terminated = false
+            while let inner = iterator.next() {
+                if inner == "-" { terminated = true; break }
+                b64.append(inner)
+            }
+            if b64.isEmpty {
+                out.append("&")  // "&-" 表示字面量 &
+                continue
+            }
+            guard terminated else { return name }
+            var padded = b64.replacingOccurrences(of: ",", with: "/")
+            while padded.count % 4 != 0 { padded.append("=") }
+            guard let data = Data(base64Encoded: padded), data.count % 2 == 0 else { return name }
+            var units: [UInt16] = []
+            var index = data.startIndex
+            while index < data.endIndex {
+                let high = UInt16(data[index])
+                let low = UInt16(data[data.index(after: index)])
+                units.append(high << 8 | low)
+                index = data.index(index, offsetBy: 2)
+            }
+            out += String(decoding: units, as: UTF16.self)
+        }
+        return out
+    }
+
+    /// 发送到协议前对非 ASCII 文件夹名做 modified UTF-7 编码
+    nonisolated private func wireFolderName(_ name: String) -> String {
+        name.unicodeScalars.allSatisfy { $0.isASCII } ? name : Self.encodeModifiedUTF7(name)
     }
 
     /// 解析文件夹状态（邮件总数和未读数）
@@ -350,12 +416,17 @@ class IMAPEmailService: ObservableObject {
 
         do {
             let fetchCommand = "FETCH \(startSeq):\(endSeq) (UID FLAGS INTERNALDATE ENVELOPE)"
-            let fetchResponse = try await withTaskTimeout(seconds: 120) {
-                try await self.socket!.sendCommand(fetchCommand)
+            // 超时预算要传给 socket 本身（其默认 60 秒超时会先触发并断开连接）
+            let fetchResponse = try await withTaskTimeout(seconds: 125) {
+                try await self.socket!.sendCommand(fetchCommand, timeout: 120)
             }
             imapLog("fetchEmailList: UID FETCH 响应长度: \(fetchResponse.count)")
 
-            let emails = parseBatchEmailResponse(fetchResponse, folder: folder)
+            // 大响应的正则解析放到后台线程，避免同步邮件时主线程卡死
+            let account = currentEmail
+            let emails = await Task.detached(priority: .userInitiated) {
+                self.parseBatchEmailResponse(fetchResponse, folder: folder, account: account)
+            }.value
             imapLog("fetchEmailList: 直接 FETCH 解析到 \(emails.count) 封邮件")
 
             if !emails.isEmpty {
@@ -370,8 +441,8 @@ class IMAPEmailService: ObservableObject {
 
         // 策略2：使用 UID SEARCH 获取最近的 UID 列表（带更长超时）
         imapLog("fetchEmailList: 策略2 - 使用 UID SEARCH 获取 UID 列表")
-        let uidSearchResponse = try await withTaskTimeout(seconds: 180) {
-            try await self.socket!.sendCommand("UID SEARCH 1:*")
+        let uidSearchResponse = try await withTaskTimeout(seconds: 185) {
+            try await self.socket!.sendCommand("UID SEARCH 1:*", timeout: 180)
         }
         imapLog("fetchEmailList: UID SEARCH 响应长度: \(uidSearchResponse.count)")
 
@@ -403,7 +474,10 @@ class IMAPEmailService: ObservableObject {
             let fetchResponse = try await socket!.sendCommand(fetchCommand)
             imapLog("fetchEmailList: 批次响应长度: \(fetchResponse.count)")
 
-            let parsedEmails = parseBatchEmailResponse(fetchResponse, folder: folder)
+            let account = currentEmail
+            let parsedEmails = await Task.detached(priority: .userInitiated) {
+                self.parseBatchEmailResponse(fetchResponse, folder: folder, account: account)
+            }.value
             emails.append(contentsOf: parsedEmails)
             imapLog("fetchEmailList: 批次解析到 \(parsedEmails.count) 封邮件")
         }
@@ -466,7 +540,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 解析批量 FETCH 响应
-    private func parseBatchEmailResponse(_ response: String, folder: EmailFolder) -> [Email] {
+    nonisolated func parseBatchEmailResponse(_ response: String, folder: EmailFolder, account: String) -> [Email] {
         var emails: [Email] = []
         imapLog("parseBatchEmailResponse: 开始解析，响应长度: \(response.count)")
 
@@ -548,8 +622,8 @@ class IMAPEmailService: ObservableObject {
                     if let endIdx = braceEnd, endIdx > braceStart {
                         let envelopeSection = String(fetchContent[braceStart...endIdx])
 
-                        // 解析日期
-                        let date = parseInternalDate(from: fetchContent) ?? parseEnvelopeDate(envelopeSection) ?? Date()
+                        // 解析日期；失败沉底显示（回退 Date() 会让旧邮件每次刷新都跳到顶部）
+                        let date = parseInternalDate(from: fetchContent) ?? parseEnvelopeDate(envelopeSection) ?? Date(timeIntervalSince1970: 0)
 
                         // 解析主题
                         let subject = extractEnvelopeSubject(envelopeSection) ?? "(无主题)"
@@ -557,13 +631,16 @@ class IMAPEmailService: ObservableObject {
                         // 解析发件人
                         let (senderName, senderEmail) = parseEnvelopeFrom(envelopeSection)
 
+                        // 注意：IMAP UID 只在单个文件夹内唯一，直接当全局主键会让
+                        // INBOX 和已发送里 UID 相同的两封邮件在本地互相覆盖。
+                        // 因此 id 加文件夹前缀作为全局主键，messageId 保留纯 UID 供协议命令使用。
                         let email = Email(
-                            id: uid,
+                            id: "\(folder.rawValue)#\(uid)",
                             messageId: uid,
                             subject: subject,
                             senderName: senderName,
                             senderEmail: senderEmail,
-                            recipientEmail: currentEmail,
+                            recipientEmail: account,
                             body: "",
                             date: date,
                             isRead: isRead,
@@ -600,8 +677,9 @@ class IMAPEmailService: ObservableObject {
         // 同时获取 ENVELOPE 和 BODY[TEXT]，一次 FETCH 完成
         // 这样可以减少网络往返，提高效率
         do {
-            let fetchCommand = "UID FETCH \(messageId) (FLAGS INTERNALDATE ENVELOPE BODY[TEXT]<0.1048576>)"
-            imapLog("fetchEmailDetail: 发送 UID FETCH (ENVELOPE + BODY[TEXT]) 命令")
+            // PEEK 避免服务器把邮件误标已读；HEADER.FIELDS 提供 Content-Type/CTE 供正文解码
+            let fetchCommand = "UID FETCH \(extractUID(messageId)) (FLAGS INTERNALDATE ENVELOPE BODY.PEEK[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.1048576>)"
+            imapLog("fetchEmailDetail: 发送 UID FETCH (ENVELOPE + BODY.PEEK) 命令")
 
             let response = try await withTaskTimeout(seconds: 60) {
                 try await self.socket!.sendCommand(fetchCommand)
@@ -632,7 +710,7 @@ class IMAPEmailService: ObservableObject {
 
         // 如果综合 FETCH 失败，尝试单独获取 ENVELOPE
         do {
-            let fetchCommand = "UID FETCH \(messageId) (FLAGS INTERNALDATE ENVELOPE)"
+            let fetchCommand = "UID FETCH \(extractUID(messageId)) (FLAGS INTERNALDATE ENVELOPE)"
             let response = try await withTaskTimeout(seconds: 30) {
                 try await self.socket!.sendCommand(fetchCommand)
             }
@@ -660,8 +738,8 @@ class IMAPEmailService: ObservableObject {
         // 尝试获取正文，最多重试2次
         for attempt in 1...3 {
             do {
-                // 获取前 1MB 的正文内容（使用部分 fetch）
-                let fetchCommand = "UID FETCH \(email.messageId) (BODY[TEXT]<0.1048576>)"
+                // 获取前 1MB 的正文内容（PEEK 避免误标已读，带头部字段供解码）
+                let fetchCommand = "UID FETCH \(extractUID(email.messageId)) (BODY.PEEK[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.1048576>)"
                 let timeout: TimeInterval = attempt == 1 ? 30 : 45  // 首次30秒，重试45秒
 
                 let response = try await withTaskTimeout(seconds: timeout) {
@@ -697,6 +775,36 @@ class IMAPEmailService: ObservableObject {
                 email.body = "(邮件内容加载失败，请点击刷新)"
             }
         }
+    }
+
+    /// 按"线路字节数"截取 IMAP literal 内容（{N} 中的 N 是字节数而非字符数）。
+    /// 响应字符串有两种来源（见 IMAPSocket.decodeResponse）：
+    /// - UTF-8 解码成功：一个中文字符对应 3 个线路字节，用 utf8 视图计数；
+    /// - Latin-1 无损保留（响应含非 UTF-8 字节时）：一个字符恰对应 1 个线路字节，按标量计数。
+    /// 区分方式：Latin-1 解码不可能产生 >0xFF 的标量，因此含 >0xFF 标量的必是 UTF-8 路径；
+    /// 全部 ≤0xFF 时按 1 字符 = 1 字节处理（纯 ASCII 下两种计数等价）。
+    nonisolated func extractLiteral(from text: String, startingAt start: String.Index, byteCount: Int) -> String {
+        let isLatin1Preserved = !text.unicodeScalars.contains { $0.value > 0xFF }
+
+        if isLatin1Preserved {
+            let available = text.distance(from: start, to: text.endIndex)
+            let end = text.index(start, offsetBy: min(byteCount, available))
+            return String(text[start..<end])
+        }
+
+        let utf8 = text.utf8
+        guard let u8start = start.samePosition(in: utf8) else {
+            let charCount = min(byteCount, text.distance(from: start, to: text.endIndex))
+            let end = text.index(start, offsetBy: charCount)
+            return String(text[start..<end])
+        }
+        var u8end = utf8.index(u8start, offsetBy: byteCount, limitedBy: utf8.endIndex) ?? utf8.endIndex
+        // 若落在多字节字符中间，退到最近的合法字符边界
+        while u8end > u8start, String.Index(u8end, within: text) == nil {
+            u8end = utf8.index(before: u8end)
+        }
+        let end = String.Index(u8end, within: text) ?? text.endIndex
+        return String(text[start..<end])
     }
 
     /// 只解析正文部分
@@ -735,14 +843,8 @@ class IMAPEmailService: ObservableObject {
                 actualStartIdx = response.index(actualStartIdx, offsetBy: 1)
             }
 
-            // 提取正文（限制最大 1MB）
-            var endIdx = actualStartIdx
-            for _ in 0..<min(bodySize, 1048576) {
-                guard endIdx < response.endIndex else { break }
-                endIdx = response.index(after: endIdx)
-            }
-
-            let rawBody = String(response[actualStartIdx..<endIdx])
+            // 提取正文（{N} 按字节数截取，限制最大 1MB）
+            let rawBody = extractLiteral(from: response, startingAt: actualStartIdx, byteCount: min(bodySize, 1048576))
             imapLog("parseEmailBodyOnly: 提取到原始正文, 长度: \(rawBody.count)")
 
             var decoded: String
@@ -790,13 +892,7 @@ class IMAPEmailService: ObservableObject {
                 actualStartIdx = response.index(actualStartIdx, offsetBy: 1)
             }
 
-            var endIdx = actualStartIdx
-            for _ in 0..<min(bodySize, 1048576) {
-                guard endIdx < response.endIndex else { break }
-                endIdx = response.index(after: endIdx)
-            }
-
-            let rawBody = String(response[actualStartIdx..<endIdx])
+            let rawBody = extractLiteral(from: response, startingAt: actualStartIdx, byteCount: min(bodySize, 1048576))
             var decoded = decodeEmailBody(rawBody, contentTransferEncoding: detectBodyEncoding(rawBody: rawBody, fromResponse: response), defaultCharset: charset)
 
             // 如果解码后的内容是HTML，提取纯文本
@@ -867,14 +963,8 @@ class IMAPEmailService: ObservableObject {
                                 contentStart = afterPattern.index(after: contentStart)
                             }
 
-                            // 提取正文
-                            var contentEnd = contentStart
-                            for _ in 0..<min(bodySize, 1048576) {
-                                guard contentEnd < afterPattern.endIndex else { break }
-                                contentEnd = afterPattern.index(after: contentEnd)
-                            }
-
-                            let rawBody = String(afterPattern[contentStart..<contentEnd])
+                            // 提取正文（{N} 按字节数截取；Substring 索引在原字符串中同样有效）
+                            let rawBody = extractLiteral(from: response, startingAt: contentStart, byteCount: min(bodySize, 1048576))
                             imapLog("parseEmailBodyOnly: 提取到原始正文, 长度: \(rawBody.count)")
 
                             var decoded = decodeEmailBody(rawBody, contentTransferEncoding: detectBodyEncoding(rawBody: rawBody, fromResponse: response), defaultCharset: charset)
@@ -958,7 +1048,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 解码 Base64 字符串（支持多种编码）
-    private func decodeBase64String(_ base64: String) throws -> String {
+    nonisolated func decodeBase64String(_ base64: String) throws -> String {
         let cleanBase64 = base64
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
@@ -978,14 +1068,14 @@ class IMAPEmailService: ObservableObject {
         }
 
         // 尝试 GB18030（中文编码）
-        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x80093130)))
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         if let decoded = String(data: data, encoding: gb18030), isValidDecodedString(decoded) {
             imapLog("decodeBase64String: 使用 GB18030 解码成功")
             return decoded
         }
 
         // 尝试 GBK
-        let cfGBK = CFStringEncoding(0x80000631)
+        let cfGBK = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
         let gbkEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfGBK))
         if let decoded = String(data: data, encoding: gbkEncoding), isValidDecodedString(decoded) {
             imapLog("decodeBase64String: 使用 GBK 解码成功")
@@ -997,7 +1087,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 从HTML内容中提取纯文本
-    private func extractTextFromHTML(_ html: String) -> String {
+    nonisolated func extractTextFromHTML(_ html: String) -> String {
         var text = html
 
         // 移除脚本和样式
@@ -1032,21 +1122,19 @@ class IMAPEmailService: ObservableObject {
         return text
     }
 
-    /// 从响应中提取 Content-Type
-    private func extractContentType(from response: String) -> String {
-        let patterns = [
-            #"Content-Type:\s*([^;\r\n]+)"#,
-            #"CONTENT-TYPE:\s*([^;\r\n]+)"#
-        ]
-
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-               let match = regex.firstMatch(in: response, range: NSRange(response.startIndex..., in: response)),
-               let range = Range(match.range(at: 1), in: response) {
-                return String(response[range]).trimmingCharacters(in: .whitespaces)
-            }
+    /// 从响应中提取 Content-Type。
+    /// 必须保留分号后的参数（含折行续行）：multipart 的 boundary 就在参数里，
+    /// 截断参数会导致 parseMultipartBody 拿不到 boundary、multipart 邮件永不拆分。
+    nonisolated func extractContentType(from response: String) -> String {
+        let pattern = #"Content-Type:[ \t]*([^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*)"#
+        if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+           let match = regex.firstMatch(in: response, range: NSRange(response.startIndex..., in: response)),
+           let range = Range(match.range(at: 1), in: response) {
+            // 折行的续行合并为单行
+            return String(response[range])
+                .replacingOccurrences(of: #"\r?\n[ \t]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
         }
-
         return "text/plain"
     }
 
@@ -1110,26 +1198,45 @@ class IMAPEmailService: ObservableObject {
             return nil
         }
 
-        // 使用括号计数找到匹配的右括号
+        // 使用括号计数找到匹配的右括号。
+        // 必须跳过引号字符串内的括号（主题 ":)"、发件人名 "ACME (HR)" 等），
+        // 并在括号始终未配平时安全失败，否则 endIndex 越界会直接崩溃。
         var depth = 0
-        var endIndex = startIndex
-        for char in response[startIndex...] {
-            if char == "(" {
+        var endIndex: String.Index?
+        var inString = false
+        var escaped = false
+        var idx = startIndex
+        while idx < response.endIndex {
+            let char = response[idx]
+            if escaped {
+                escaped = false
+            } else if inString {
+                if char == "\\" { escaped = true }
+                else if char == "\"" { inString = false }
+            } else if char == "\"" {
+                inString = true
+            } else if char == "(" {
                 depth += 1
             } else if char == ")" {
                 depth -= 1
                 if depth == 0 {
+                    endIndex = idx
                     break
                 }
             }
-            endIndex = response.index(after: endIndex)
+            idx = response.index(after: idx)
+        }
+
+        guard let endIndex else {
+            imapLog("ENVELOPE 括号未配平，放弃解析")
+            return nil
         }
 
         let envelopeStr = String(response[startIndex...endIndex])
         imapLog("ENVELOPE 解析成功，长度: \(envelopeStr.count)")
 
-        // 解析日期（第一个字符串）
-        let date = parseInternalDate(from: response) ?? parseEnvelopeDate(envelopeStr) ?? Date()
+        // 解析日期（第一个字符串）；解析失败沉底显示而不是伪装成刚收到的邮件
+        let date = parseInternalDate(from: response) ?? parseEnvelopeDate(envelopeStr) ?? Date(timeIntervalSince1970: 0)
 
         // 解析主题（第二个字符串）
         let subject = extractEnvelopeSubject(envelopeStr) ?? "(无主题)"
@@ -1240,7 +1347,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 检测并解析 MIME 多部分邮件
-    private func parseMultipartBody(_ body: String, contentType: String) -> String {
+    nonisolated func parseMultipartBody(_ body: String, contentType: String) -> String {
         // 解析 multipart 邮件，返回最适合显示的部分（优先 HTML）
         let boundary = extractBoundary(from: contentType)
         guard let boundary = boundary else {
@@ -1260,12 +1367,16 @@ class IMAPEmailService: ObservableObject {
             // 提取 part 的头部和正文
             let (partHeaders, partBody) = extractPartHeadersAndBody(part)
 
-            // 获取 Content-Type
-            let partContentType = partHeaders["Content-Type"] ?? "text/plain"
-            let partBodyEncoding = extractEncoding(from: partHeaders["Content-Transfer-Encoding"] ?? "")
+            // 获取 Content-Type（头名不区分大小写）
+            let partContentType = partHeaders["content-type"] ?? "text/plain"
+            let partBodyEncoding = extractEncoding(from: partHeaders["content-transfer-encoding"] ?? "")
 
-            // 解码 part 正文
-            var decodedPartBody = decodeEmailBody(partBody, contentTransferEncoding: partBodyEncoding)
+            // 解码 part 正文（带上该 part 自己声明的 charset）
+            var decodedPartBody = decodeEmailBody(
+                partBody,
+                contentTransferEncoding: partBodyEncoding,
+                defaultCharset: detectCharset(from: partContentType)
+            )
 
             // 检查是否有内嵌的多部分
             if partContentType.lowercased().contains("multipart") {
@@ -1305,7 +1416,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 从 Content-Type 中提取 boundary
-    private func extractBoundary(from contentType: String) -> String? {
+    nonisolated func extractBoundary(from contentType: String) -> String? {
         let pattern = #"boundary=["']?([^"';\s]+)"#
         if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
            let match = regex.firstMatch(in: contentType, range: NSRange(contentType.startIndex..., in: contentType)),
@@ -1316,14 +1427,14 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 从 Content-Transfer-Encoding 中提取编码类型
-    private func extractEncoding(from encoding: String) -> String {
+    nonisolated func extractEncoding(from encoding: String) -> String {
         return encoding.lowercased()
             .replacingOccurrences(of: "content-transfer-encoding:", with: "")
             .trimmingCharacters(in: .whitespaces)
     }
 
     /// 提取 part 的头部和正文
-    private func extractPartHeadersAndBody(_ part: String) -> ([String: String], String) {
+    nonisolated func extractPartHeadersAndBody(_ part: String) -> ([String: String], String) {
         var headers: [String: String] = [:]
         var body = part
 
@@ -1332,13 +1443,19 @@ class IMAPEmailService: ObservableObject {
             let headerStr = String(part[..<separatorRange.lowerBound])
             body = String(part[separatorRange.upperBound...])
 
-            // 解析头部
+            // 解析头部：头名统一小写；以空白开头的行是上一头部的折行续行（boundary/charset 常在续行里）
             let headerLines = headerStr.components(separatedBy: "\r\n")
+            var lastName: String?
             for line in headerLines {
-                if let colonIndex = line.firstIndex(of: ":") {
-                    let name = String(line[..<colonIndex]).trimmingCharacters(in: .whitespaces)
+                if let first = line.first, first == " " || first == "\t" {
+                    if let lastName {
+                        headers[lastName, default: ""] += " " + line.trimmingCharacters(in: .whitespaces)
+                    }
+                } else if let colonIndex = line.firstIndex(of: ":") {
+                    let name = String(line[..<colonIndex]).trimmingCharacters(in: .whitespaces).lowercased()
                     let value = String(line[line.index(after: colonIndex)...]).trimmingCharacters(in: .whitespaces)
                     headers[name] = value
+                    lastName = name
                 }
             }
         }
@@ -1347,7 +1464,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 从 Content-Type 中提取 charset
-    private func detectCharset(from contentType: String) -> String {
+    nonisolated func detectCharset(from contentType: String) -> String {
         let patterns = [
             #"charset=["']?([^"'\s;]+)"#,
             #"charset=["']?([^"'\r\n;]+)"#
@@ -1367,7 +1484,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 自动检测正文编码类型
-    private func detectBodyEncoding(rawBody: String, fromResponse response: String) -> String {
+    nonisolated func detectBodyEncoding(rawBody: String, fromResponse response: String) -> String {
         // 首先查找 Content-Transfer-Encoding 头
         let patterns = [
             #"Content-Transfer-Encoding:\s*([^\r\n]+)"#,
@@ -1419,7 +1536,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 使用指定字符集解码数据
-    private func decodeWithCharset(data: Data, charset: String) -> String? {
+    nonisolated func decodeWithCharset(data: Data, charset: String) -> String? {
         let normalizedCharset = charset.lowercased().replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "")
 
         switch normalizedCharset {
@@ -1427,27 +1544,17 @@ class IMAPEmailService: ObservableObject {
             return String(data: data, encoding: .utf8)
 
         case "gb18030":
-            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x80093130)))
+            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
             return String(data: data, encoding: encoding)
 
-        case "gbk", "windows936", "cp936":
-            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x80000631)))
+        case "gbk", "windows936", "cp936", "gb2312", "gb23121980", "hzgb2312":
+            // iOS 运行时不提供 GBK/GB2312 的 CFString 转换（String(data:encoding:) 恒为 nil），
+            // 统一用其超集 GB18030 解码（iOS 内置支持，向下兼容 GBK/GB2312）
+            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
             return String(data: data, encoding: encoding)
-
-        case "gb2312", "gb23121980", "hzgb2312":
-            // GB2312 通常可以用 GB18030 或 GBK 来解码
-            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x80000631)))
-            if let decoded = String(data: data, encoding: encoding) {
-                // 检查是否包含合理的中文字符
-                let chineseCount = decoded.unicodeScalars.filter { $0.value >= 0x4E00 && $0.value <= 0x9FFF }.count
-                if chineseCount > decoded.count / 10 {
-                    return decoded
-                }
-            }
-            return nil
 
         case "big5", "big5hkscs":
-            let encoding = CFStringEncoding(0x80000401)
+            let encoding = CFStringEncoding(CFStringEncodings.big5.rawValue)
             let nsEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(encoding))
             return String(data: data, encoding: nsEncoding)
 
@@ -1461,7 +1568,7 @@ class IMAPEmailService: ObservableObject {
             return String(data: data, encoding: .shiftJIS)
 
         case "eucjp":
-            let eucJPEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x849322F2)))
+            let eucJPEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.EUC_JP.rawValue)))
             return String(data: data, encoding: eucJPEncoding)
 
         case "iso2022jp", "jis":
@@ -1473,14 +1580,14 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 解码邮件正文
-    private func decodeEmailBody(_ body: String, contentTransferEncoding: String, defaultCharset: String = "utf-8") -> String {
+    nonisolated func decodeEmailBody(_ body: String, contentTransferEncoding: String, defaultCharset: String = "utf-8") -> String {
         let encoding = contentTransferEncoding.lowercased()
         let charset = defaultCharset.lowercased()
         imapLog("decodeEmailBody: 编码类型=\(encoding), charset=\(charset), 原始长度=\(body.count)")
 
         // 尝试 Quoted-Printable 解码
         if encoding.contains("quoted-printable") || encoding == "qp" {
-            if let decoded = decodeQuotedPrintable(body) {
+            if let decoded = decodeQuotedPrintable(body, charset: charset) {
                 imapLog("Quoted-Printable 解码成功，长度: \(decoded.count)")
                 return decoded
             }
@@ -1507,13 +1614,13 @@ class IMAPEmailService: ObservableObject {
                     return decoded
                 }
                 // 尝试 GB18030（中文）
-                let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x80093130)))
+                let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
                 if let decoded = String(data: data, encoding: gb18030), isValidDecodedString(decoded) {
                     imapLog("Base64 GB18030 解码成功")
                     return decoded
                 }
                 // 尝试 GBK（中文编码）
-                let cfGBK = CFStringEncoding(0x80000631)
+                let cfGBK = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
                 let gbkEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfGBK))
                 if let decoded = String(data: data, encoding: gbkEncoding), isValidDecodedString(decoded) {
                     imapLog("Base64 GBK 解码成功")
@@ -1538,7 +1645,7 @@ class IMAPEmailService: ObservableObject {
 
         // 自动检测：如果包含大量 =XX 格式，尝试 QP 解码
         if containsQPChars(body) {
-            if let decoded = decodeQuotedPrintable(body) {
+            if let decoded = decodeQuotedPrintable(body, charset: charset) {
                 imapLog("QP 自动解码成功，长度: \(decoded.count)")
                 return decoded
             }
@@ -1562,13 +1669,13 @@ class IMAPEmailService: ObservableObject {
                     return decoded
                 }
                 // 尝试 GB18030
-                let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x80093130)))
+                let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
                 if let decoded = String(data: data, encoding: gb18030), isValidDecodedString(decoded) {
                     imapLog("自动 Base64 GB18030 解码成功")
                     return decoded
                 }
                 // 尝试 GBK
-                let cfGBK = CFStringEncoding(0x80000631)
+                let cfGBK = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
                 let gbkEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfGBK))
                 if let decoded = String(data: data, encoding: gbkEncoding), isValidDecodedString(decoded) {
                     imapLog("自动 Base64 GBK 解码成功")
@@ -1590,13 +1697,28 @@ class IMAPEmailService: ObservableObject {
             }
         }
 
+        // 8bit 原始字节路径：socket 层对非 UTF-8 响应用 Latin-1 无损保留，
+        // 此处还原原始字节后按声明的 charset（或 UTF-8）恢复真实文本
+        if let rawData = body.data(using: .isoLatin1) {
+            if charset != "utf-8", charset != "utf8",
+               let decoded = decodeWithCharset(data: rawData, charset: charset),
+               isValidDecodedString(decoded) {
+                imapLog("8bit 按 charset \(charset) 恢复成功")
+                return decoded
+            }
+            if let decoded = String(data: rawData, encoding: .utf8), decoded != body {
+                imapLog("8bit 按 UTF-8 恢复成功")
+                return decoded
+            }
+        }
+
         // 返回原始内容
         imapLog("使用原始文本")
         return body
     }
 
     /// 检查字符串是否可能是 Base64 编码
-    private func isLikelyBase64(_ str: String) -> Bool {
+    nonisolated func isLikelyBase64(_ str: String) -> Bool {
         let base64Chars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
         let charCount = str.unicodeScalars.filter { base64Chars.contains($0) }.count
         let ratio = Double(charCount) / Double(str.count)
@@ -1605,7 +1727,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 检查字符串是否包含 Quoted-Printable 特征
-    private func containsQPChars(_ str: String) -> Bool {
+    nonisolated func containsQPChars(_ str: String) -> Bool {
         // QP 特征: =XX 格式的十六进制编码
         let pattern = #"=[0-9A-Fa-f]{2}"#
         if let regex = try? NSRegularExpression(pattern: pattern),
@@ -1615,56 +1737,70 @@ class IMAPEmailService: ObservableObject {
         return false
     }
 
-    /// 解码 Quoted-Printable 编码
-    private func decodeQuotedPrintable(_ input: String) -> String? {
-        var result = ""
-        var index = input.startIndex
+    /// 解码 Quoted-Printable 编码。
+    /// 必须按"字节"累积后再整体按 charset 解码：=E4=BD=A0 是 UTF-8 "你" 的三个字节，
+    /// 逐字节转成 Latin-1 码点会得到 "ä½ " 这类乱码（历史 bug 的根因之一）。
+    nonisolated func decodeQuotedPrintable(_ input: String, charset: String = "utf-8") -> String? {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(input.utf8.count)
 
+        var index = input.startIndex
         while index < input.endIndex {
             let char = input[index]
 
             if char == "=" {
-                // 检查是否有十六进制编码
                 let nextIndex = input.index(after: index)
                 if nextIndex < input.endIndex {
                     let nextChar = input[nextIndex]
 
-                    if nextChar == "\r" || nextChar == "\n" {
-                        // 软换行 = 后面跟换行，表示该行继续
-                        index = input.index(after: nextIndex)
+                    // 软换行：= 后跟换行表示该行继续。
+                    // Swift 中 "\r\n" 是单个 grapheme Character，必须一并判断
+                    if nextChar == "\r\n" || nextChar == "\r" || nextChar == "\n" {
+                        var skipTo = input.index(after: nextIndex)
+                        if nextChar == "\r", skipTo < input.endIndex, input[skipTo] == "\n" {
+                            skipTo = input.index(after: skipTo)
+                        }
+                        index = skipTo
                         continue
                     }
 
-                    // 检查 =XX 格式
-                    let hexStart = nextIndex
-                    let hexEnd = input.index(hexStart, offsetBy: 2, limitedBy: input.endIndex) ?? input.endIndex
-
-                    if hexEnd >= input.endIndex {
-                        result.append(char)
-                        index = input.index(after: index)
-                        continue
-                    }
-
-                    let hexStr = String(input[hexStart..<hexEnd])
-                    if let hexValue = UInt8(hexStr, radix: 16) {
-                        result.append(Character(UnicodeScalar(hexValue)))
+                    if let hexEnd = input.index(nextIndex, offsetBy: 2, limitedBy: input.endIndex),
+                       let hexValue = UInt8(input[nextIndex..<hexEnd], radix: 16) {
+                        bytes.append(hexValue)
                         index = hexEnd
                         continue
                     }
                 }
-                result.append(char)
+                bytes.append(UInt8(ascii: "="))
                 index = input.index(after: index)
             } else {
-                result.append(char)
+                // 普通字符按其原始字节写入（socket 层 Latin-1 保留时每字符即一字节）
+                if let scalar = char.unicodeScalars.first, char.unicodeScalars.count == 1, scalar.value <= 0xFF {
+                    bytes.append(UInt8(scalar.value))
+                } else {
+                    bytes.append(contentsOf: Array(String(char).utf8))
+                }
                 index = input.index(after: index)
             }
         }
 
-        return result
+        let data = Data(bytes)
+        if let decoded = decodeWithCharset(data: data, charset: charset), isValidDecodedString(decoded) {
+            return decoded
+        }
+        if let decoded = String(data: data, encoding: .utf8) {
+            return decoded
+        }
+        // GB 系列兜底（国内邮件常见）
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        if let decoded = String(data: data, encoding: gb18030), isValidDecodedString(decoded) {
+            return decoded
+        }
+        return String(data: data, encoding: .isoLatin1)
     }
 
     /// 解析信封日期
-    private func parseEnvelopeDate(_ envelopeStr: String) -> Date? {
+    nonisolated func parseEnvelopeDate(_ envelopeStr: String) -> Date? {
         // ENVELOPE 格式: (date subject from sender reply-to to cc bcc in-reply-to message-id)
         // date 是第一个元素，可能是 NIL 或带引号的日期字符串
 
@@ -1696,7 +1832,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 解析服务器接收时间
-    private func parseInternalDate(from response: String) -> Date? {
+    nonisolated func parseInternalDate(from response: String) -> Date? {
         let pattern = #"INTERNALDATE\s+"([^"]+)""#
 
         if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
@@ -1711,7 +1847,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 提取信封主题
-    private func extractEnvelopeSubject(_ envelopeStr: String) -> String? {
+    nonisolated func extractEnvelopeSubject(_ envelopeStr: String) -> String? {
         // 主题是信封中的第三个元素（索引2），格式: NIL 或 "主题" 或 =?charset?B?base64?=
 
         // 找到 ENVELOPE 后的内容（去掉前面的日期和发件人等）
@@ -1787,7 +1923,7 @@ class IMAPEmailService: ObservableObject {
             if !subjectElement.isEmpty && subjectElement != "NIL" {
                 var subject = subjectElement
                 // 解码 Base64 编码的主题
-                if subject.hasPrefix("=?") && subject.hasSuffix("?=") {
+                if subject.contains("=?") {
                     subject = decodeIMAPEncodedWord(subject) ?? subject
                 }
                 imapLog("extractEnvelopeSubject: 找到主题 (索引1): \(subject.prefix(50))")
@@ -1804,7 +1940,7 @@ class IMAPEmailService: ObservableObject {
             if index > 1 && !element.isEmpty && element != "NIL" && !element.hasPrefix("((") {
                 var subject = element.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
                 // 解码 Base64 编码的主题
-                if subject.hasPrefix("=?") && subject.hasSuffix("?=") {
+                if subject.contains("=?") {
                     subject = decodeIMAPEncodedWord(subject) ?? subject
                 }
                 imapLog("extractEnvelopeSubject: 找到主题 (索引\(index)): \(subject.prefix(50))")
@@ -1815,70 +1951,77 @@ class IMAPEmailService: ObservableObject {
         return nil
     }
 
-    /// 解码 IMAP 编码字符（Base64 或 Quoted-Printable）
-    private func decodeIMAPEncodedWord(_ encoded: String) -> String? {
-        // 格式: =?charset?B?base64?= 或 =?charset?Q?qp?= 或 =?charset?b?base64?=
-        // 使用大小写不敏感匹配
+    /// 解码 RFC 2047 编码字（=?charset?B/Q?...?=）。
+    /// 支持一段文本中混有多个编码字（相邻编码字之间的空白按规范忽略），
+    /// 优先使用声明的 charset 解码，Q 编码中 '_' 代表空格。
+    nonisolated func decodeIMAPEncodedWord(_ encoded: String) -> String? {
+        let pattern = #"=\?([^?]+)\?([BbQq])\?([^?]*)\?="#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = encoded as NSString
+        let matches = regex.matches(in: encoded, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return nil }
 
-        // 首先尝试 Base64 解码 (=?charset?B?...?= 或 =?charset?b?...?=)
-        let base64Pattern = #"=\?([^?]+)\?([Bb])\?([^?]+)\?="#
-        if let regex = try? NSRegularExpression(pattern: base64Pattern),
-           let match = regex.firstMatch(in: encoded, range: NSRange(encoded.startIndex..., in: encoded)),
-           let base64Range = Range(match.range(at: 3), in: encoded) {
-            let base64 = String(encoded[base64Range])
-            let charset = String(encoded[Range(match.range(at: 1), in: encoded)!]).uppercased()
-            imapLog("decodeIMAPEncodedWord: 尝试 Base64 解码, charset=\(charset), base64=\(base64.prefix(30))")
-            if let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) {
-                // 根据 charset 尝试不同编码
-                // 注意：Swift 不直接支持 GB2312/GBK，但 isoLatin1 可以处理部分中文
-                let encodings: [String.Encoding] = [
-                    .utf8,  // UTF-8（表情符号）
-                    .unicode,  // Unicode
-                    .isoLatin1,  // ISO Latin-1（可处理 GB2312 编码的中文）
-                    .windowsCP1252,  // Windows Latin-1
-                    .ascii  // ASCII
-                ]
+        var result = ""
+        var lastEnd = 0
+        for match in matches {
+            let between = ns.substring(with: NSRange(location: lastEnd, length: match.range.location - lastEnd))
+            if !between.trimmingCharacters(in: .whitespaces).isEmpty {
+                result += between
+            }
+            let charset = ns.substring(with: match.range(at: 1))
+            let kind = ns.substring(with: match.range(at: 2)).uppercased()
+            let payload = ns.substring(with: match.range(at: 3))
+            result += decodeSingleEncodedWord(charset: charset, kind: kind, payload: payload)
+                ?? ns.substring(with: match.range)
+            lastEnd = match.range.location + match.range.length
+        }
+        if lastEnd < ns.length {
+            result += ns.substring(from: lastEnd)
+        }
+        return result
+    }
 
-                for encoding in encodings {
-                    if let decoded = String(data: data, encoding: encoding) {
-                        imapLog("decodeIMAPEncodedWord: \(encoding) 解码成功: \(decoded.prefix(30))")
-                        // 验证解码结果不包含太多无效字符
-                        if isValidDecodedString(decoded) {
-                            return decoded
-                        }
-                    }
-                }
-
-                // 如果标准编码都失败，尝试基于 charset 的特定解码
-                if charset.contains("GB") || charset.contains("CN") {
-                    // 对于中文编码，尝试作为 GB18030（兼容 GBK/GB2312）处理
-                    if let decoded = try? decodeWithGB18030(data) {
-                        imapLog("decodeIMAPEncodedWord: GB18030 解码成功")
-                        return decoded
-                    }
+    nonisolated func decodeSingleEncodedWord(charset: String, kind: String, payload: String) -> String? {
+        let data: Data?
+        if kind == "B" {
+            data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters)
+        } else {
+            var bytes: [UInt8] = []
+            var idx = payload.startIndex
+            while idx < payload.endIndex {
+                let ch = payload[idx]
+                if ch == "_" {
+                    bytes.append(0x20)  // RFC 2047: Q 编码中 '_' 表示空格
+                    idx = payload.index(after: idx)
+                } else if ch == "=",
+                          let hexEnd = payload.index(idx, offsetBy: 3, limitedBy: payload.endIndex),
+                          let value = UInt8(payload[payload.index(after: idx)..<hexEnd], radix: 16) {
+                    bytes.append(value)
+                    idx = hexEnd
+                } else {
+                    bytes.append(contentsOf: Array(String(ch).utf8))
+                    idx = payload.index(after: idx)
                 }
             }
+            data = Data(bytes)
         }
 
-        // 尝试 Quoted-Printable 解码 (=?charset?Q?...?= 或 =?charset?q?...?=)
-        let qpPattern = #"=\?([^?]+)\?([Qq])\?([^?]+)\?="#
-        if let regex = try? NSRegularExpression(pattern: qpPattern),
-           let match = regex.firstMatch(in: encoded, range: NSRange(encoded.startIndex..., in: encoded)),
-           let qpRange = Range(match.range(at: 3), in: encoded) {
-            let qpStr = String(encoded[qpRange])
-            imapLog("decodeIMAPEncodedWord: 尝试 QP 解码, qpStr=\(qpStr.prefix(30))")
-            if let decoded = decodeQuotedPrintable(qpStr) {
-                imapLog("decodeIMAPEncodedWord: QP 解码成功: \(decoded.prefix(30))")
-                return decoded
-            }
-        }
+        guard let data else { return nil }
 
-        imapLog("decodeIMAPEncodedWord: 解码失败，返回原始值")
-        return nil
+        if let decoded = decodeWithCharset(data: data, charset: charset), isValidDecodedString(decoded) {
+            return decoded
+        }
+        if let decoded = String(data: data, encoding: .utf8), isValidDecodedString(decoded) {
+            return decoded
+        }
+        if let decoded = try? decodeWithGB18030(data), isValidDecodedString(decoded) {
+            return decoded
+        }
+        return String(data: data, encoding: .isoLatin1)
     }
 
     /// 验证解码后的字符串是否有效
-    private func isValidDecodedString(_ str: String) -> Bool {
+    nonisolated func isValidDecodedString(_ str: String) -> Bool {
         // 检查是否包含太多控制字符（排除换行和Tab）
         var controlCount = 0
         let controlSet = CharacterSet.controlCharacters
@@ -1893,7 +2036,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 使用 GB18030 编码解码数据（兼容 GBK/GB2312）
-    private func decodeWithGB18030(_ data: Data) throws -> String? {
+    nonisolated func decodeWithGB18030(_ data: Data) throws -> String? {
         // GB18030 是 GBK 的超集，编码范围更广
         // 由于 Swift 不直接支持 GB18030，我们手动实现解码
         var result = ""
@@ -1973,7 +2116,7 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 解析信封发件人
-    private func parseEnvelopeFrom(_ envelopeStr: String) -> (name: String, email: String) {
+    nonisolated func parseEnvelopeFrom(_ envelopeStr: String) -> (name: String, email: String) {
         // 发件人格式: (("Name" NIL "user" "domain.com")) 或 ((NIL NIL "user" "domain.com"))
 
         // 查找第一个地址结构
@@ -2000,7 +2143,7 @@ class IMAPEmailService: ObservableObject {
             }
 
             // 解码 Base64 编码的名字
-            if name.hasPrefix("=?") && name.hasSuffix("?=") {
+            if name.contains("=?") {
                 if let decoded = decodeIMAPEncodedWord(name) {
                     name = decoded
                 }
@@ -2013,18 +2156,27 @@ class IMAPEmailService: ObservableObject {
     }
 
     /// 标记邮件为已读
+    // 注意：所有单封邮件操作必须使用 UID 变体命令（UID STORE / UID COPY / UID EXPUNGE），
+    // 普通 STORE/COPY 按"序号"寻址，会作用到错误的邮件上。
+    // 调用方可能传 Email.id（"文件夹#UID"）或 Email.messageId（纯 UID），先归一化。
+
+    /// 从 "文件夹#UID" 或纯 UID 中提取协议命令使用的 UID
+    private func extractUID(_ identifier: String) -> String {
+        if let hashIndex = identifier.lastIndex(of: "#") {
+            return String(identifier[identifier.index(after: hashIndex)...])
+        }
+        return identifier
+    }
+
     func markAsRead(_ messageId: String) async throws {
         guard isConnected else { throw IMAPError.notConnected }
 
-        let response = try await socket!.sendCommand("STORE \(messageId) +FLAGS (\\Seen)")
-        if !response.contains("OK") {
-            throw IMAPError.operationFailed
-        }
+        let response = try await socket!.sendCommand("UID STORE \(extractUID(messageId)) +FLAGS (\\Seen)")
+        guard isTaggedOK(response) else { throw IMAPError.operationFailed }
 
         // 更新本地未读数
         if unreadCount > 0 {
             unreadCount -= 1
-            imapLog("markAsRead: 未读数 -1，当前未读数: \(unreadCount)")
         }
     }
 
@@ -2032,82 +2184,93 @@ class IMAPEmailService: ObservableObject {
     func markAsUnread(_ messageId: String) async throws {
         guard isConnected else { throw IMAPError.notConnected }
 
-        let response = try await socket!.sendCommand("STORE \(messageId) -FLAGS (\\Seen)")
-        if !response.contains("OK") {
-            throw IMAPError.operationFailed
-        }
+        let response = try await socket!.sendCommand("UID STORE \(extractUID(messageId)) -FLAGS (\\Seen)")
+        guard isTaggedOK(response) else { throw IMAPError.operationFailed }
 
         // 更新本地未读数
         unreadCount += 1
-        imapLog("markAsUnread: 未读数 +1，当前未读数: \(unreadCount)")
     }
 
     /// 添加星标
     func addStar(_ messageId: String) async throws {
         guard isConnected else { throw IMAPError.notConnected }
 
-        let response = try await socket!.sendCommand("STORE \(messageId) +FLAGS (\\Flagged)")
-        if !response.contains("OK") {
-            throw IMAPError.operationFailed
-        }
+        let response = try await socket!.sendCommand("UID STORE \(extractUID(messageId)) +FLAGS (\\Flagged)")
+        guard isTaggedOK(response) else { throw IMAPError.operationFailed }
     }
 
     /// 移除星标
     func removeStar(_ messageId: String) async throws {
         guard isConnected else { throw IMAPError.notConnected }
 
-        let response = try await socket!.sendCommand("STORE \(messageId) -FLAGS (\\Flagged)")
-        if !response.contains("OK") {
-            throw IMAPError.operationFailed
-        }
+        let response = try await socket!.sendCommand("UID STORE \(extractUID(messageId)) -FLAGS (\\Flagged)")
+        guard isTaggedOK(response) else { throw IMAPError.operationFailed }
     }
 
-    /// 删除邮件（移动到废纸篓）
+    /// 删除邮件（移动到废纸篓；找不到废纸篓文件夹时退化为仅标记删除并 expunge）
     func deleteEmail(_ messageId: String) async throws {
         guard isConnected else { throw IMAPError.notConnected }
 
-        // 先标记为已删除
-        let response = try await socket!.sendCommand("STORE \(messageId) +FLAGS (\\Deleted)")
-        if !response.contains("OK") {
-            throw IMAPError.operationFailed
-        }
+        // 尽力先把邮件复制进废纸篓（QQ/163 的废纸篓名称各异），失败也不阻塞删除
+        _ = await tryCopy(messageId, toFolder: .trash)
+        try await markDeletedAndExpunge(messageId)
     }
 
     /// 永久删除邮件
     func expungeEmail(_ messageId: String) async throws {
         guard isConnected else { throw IMAPError.notConnected }
-
-        try await deleteEmail(messageId)
-        let expungeResponse = try await socket!.sendCommand("EXPUNGE")
-        if !expungeResponse.contains("OK") {
-            throw IMAPError.operationFailed
-        }
+        try await markDeletedAndExpunge(messageId)
     }
 
     /// 移动邮件到文件夹
     func moveEmail(_ messageId: String, toFolder: EmailFolder) async throws {
         guard isConnected else { throw IMAPError.notConnected }
 
-        // IMAP 移动需要 COPY + DELETE
-        let copyResponse = try await socket!.sendCommand("COPY \(messageId) \(encodeIMAPString(toFolder.rawValue))")
-        if !copyResponse.contains("OK") {
+        guard await tryCopy(messageId, toFolder: toFolder) else {
             throw IMAPError.operationFailed
         }
-
-        // 删除原邮件
-        try await deleteEmail(messageId)
+        try await markDeletedAndExpunge(messageId)
     }
 
-    /// 编码 IMAP 字符串
-    private func encodeIMAPString(_ string: String) -> String {
-        if string.contains(" ") || string.contains("@") || string.contains("%") || string.contains("*") {
-            return "\"\(string)\""
+    /// 尝试把邮件复制到目标文件夹（逐个尝试服务器可能使用的文件夹名）
+    private func tryCopy(_ identifier: String, toFolder folder: EmailFolder) async -> Bool {
+        let uid = extractUID(identifier)
+        for folderName in getPossibleFolderNames(folder.rawValue) {
+            if let response = try? await socket!.sendCommand("UID COPY \(uid) \(encodeIMAPString(wireFolderName(folderName)))"),
+               isTaggedOK(response) {
+                return true
+            }
         }
-        return string
+        return false
+    }
+
+    /// 标记 \Deleted 并 expunge；优先 UID EXPUNGE（UIDPLUS），失败退回全量 EXPUNGE
+    private func markDeletedAndExpunge(_ identifier: String) async throws {
+        let uid = extractUID(identifier)
+        let storeResponse = try await socket!.sendCommand("UID STORE \(uid) +FLAGS (\\Deleted)")
+        guard isTaggedOK(storeResponse) else { throw IMAPError.operationFailed }
+
+        if let uidExpunge = try? await socket!.sendCommand("UID EXPUNGE \(uid)"), isTaggedOK(uidExpunge) {
+            return
+        }
+        _ = try? await socket!.sendCommand("EXPUNGE")
+    }
+
+    /// tagged 响应是否为 OK（按行首匹配，避免误配正文里的 "OK"）
+    private func isTaggedOK(_ response: String) -> Bool {
+        response.range(of: #"(?m)^A\d+ OK"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// 编码 IMAP 字符串：统一用带转义的 quoted string，避免特殊字符破坏命令
+    private func encodeIMAPString(_ string: String) -> String {
+        let escaped = string
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
     }
 
     /// 解析邮件日期
-    private func parseEmailDate(_ dateStr: String) -> Date? {
+    nonisolated func parseEmailDate(_ dateStr: String) -> Date? {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
 
@@ -2142,7 +2305,7 @@ class IMAPEmailService: ObservableObject {
 
         // 方法1：使用 STATUS 命令获取文件夹状态（不改变当前选择）
         let imapFolderName = getIMAPFolderName(folder)
-        let statusResponse = try await socket!.sendCommand("STATUS \(encodeIMAPString(imapFolderName)) (MESSAGES UNSEEN)")
+        let statusResponse = try await socket!.sendCommand("STATUS \(encodeIMAPString(wireFolderName(imapFolderName))) (MESSAGES UNSEEN)")
 
         imapLog("getUnreadCount STATUS 响应: \(statusResponse.prefix(300))")
 
@@ -2269,96 +2432,97 @@ final class ContinuationResumeGuard: @unchecked Sendable {
 
 // MARK: - IMAP Socket
 
+/// IMAP 传输层。
+///
+/// 关键设计约束（对应历史上"掉线/卡死"的根因）：
+/// - 响应完成判定按"行"锚定 tagged 结束行（`AXXX OK/NO/BAD`），
+///   不要求必须伴随 untagged 数据；`{N}` 字面量内的内容不参与行解析，
+///   避免正文里出现类似 tag 的文本导致响应被提前截断。
+/// - 缓冲区保持原始字节；解码时 UTF-8 失败则退回 Latin-1（逐字节无损映射），
+///   下游可用 `data(using: .isoLatin1)` 还原原始字节后按真实 charset 恢复，
+///   非 UTF-8 邮件不会再卡死解析导致超时。
+/// - 同一时间只允许一条命令在途，其余排队，杜绝多命令共享缓冲互相覆盖。
+/// - 命令超时后连接状态已不可信，直接断开交由上层重连。
 final class IMAPSocket: @unchecked Sendable {
     private var connection: NWConnection?
-    private var tag: Int = 0
     private let queue = DispatchQueue(label: "com.mailai.imap", qos: .userInitiated)
-    private let lock = NSLock()  // 线程锁，保护 tag 和 pendingContinuations
-    private var responseData = Data()
-    private var pendingContinuations: [Int: CheckedContinuation<String, Error>] = [:]
+    private let lock = NSLock()
+
+    private var tag = 0
+    private var buffer = Data()
+    private var closed = false
+
+    private var commandBusy = false
+    private var commandWaiters: [CheckedContinuation<Void, Error>] = []
+
+    private var pendingTag: String?
+    private var pendingContinuation: CheckedContinuation<String, Error>?
+    private var awaitingGreeting = true
     private var greetingContinuation: CheckedContinuation<String, Error>?
-    private var isReadingGreeting = true
 
     /// 连接状态变化回调
     var onConnectionStateChanged: ((NWConnection.State) -> Void)?
 
-    /// 连接是否已就绪
-    private var isConnectionReady = false
-
     func connect(host: String, port: Int) async throws {
-        print("IMAPSocket: 创建连接 to \(host):\(port)")
-
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
             port: NWEndpoint.Port(integerLiteral: UInt16(port))
         )
 
-        // 创建 TLS 参数
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.enableKeepalive = true
-
         let tlsOptions = NWProtocolTLS.Options()
-
         let parameters = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         parameters.prohibitExpensivePaths = false
 
         connection = NWConnection(to: endpoint, using: parameters)
-        print("IMAPSocket: 连接已创建")
 
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let resumeGuard = ContinuationResumeGuard()
 
             connection?.stateUpdateHandler = { [weak self] state in
-                // 已恢复后只继续转发状态变化，不再 resume
                 if resumeGuard.hasResumed {
-                    self?.onConnectionStateChanged?(state)
+                    self?.handleStateAfterReady(state)
                     return
                 }
                 switch state {
                 case .ready:
-                    guard resumeGuard.tryResume() else {
-                        self?.onConnectionStateChanged?(state)
-                        return
-                    }
-                    self?.isConnectionReady = true
-                    print("IMAPSocket: 连接就绪")
+                    guard resumeGuard.tryResume() else { return }
                     continuation.resume()
-                    // 继续监控连接状态
                     self?.onConnectionStateChanged?(state)
-                case .failed(let error):
+                case .failed, .cancelled:
                     guard resumeGuard.tryResume() else { return }
-                    print("IMAPSocket: 连接失败 - \(error)")
-                    self?.isConnectionReady = false
-                    self?.onConnectionStateChanged?(state)
-                    continuation.resume(throwing: IMAPError.connectionFailed)
-                case .cancelled:
-                    guard resumeGuard.tryResume() else { return }
-                    print("IMAPSocket: 连接被取消")
-                    self?.isConnectionReady = false
                     self?.onConnectionStateChanged?(state)
                     continuation.resume(throwing: IMAPError.connectionFailed)
                 case .waiting:
-                    print("IMAPSocket: 等待连接...")
                     self?.onConnectionStateChanged?(state)
                 default:
                     break
                 }
             }
 
-            print("IMAPSocket: 开始连接...")
             connection?.start(queue: queue)
 
-            // 30秒超时
+            // 30秒连接超时
             queue.asyncAfter(deadline: .now() + 30) { [weak self] in
                 guard !resumeGuard.hasResumed else { return }
-                print("IMAPSocket: 连接超时")
                 self?.connection?.cancel()
             }
         }
     }
 
+    /// 连接就绪后的状态变化：断开时让所有挂起的调用失败，再上报给上层重连
+    private func handleStateAfterReady(_ state: NWConnection.State) {
+        switch state {
+        case .failed, .cancelled:
+            failAllPending(with: IMAPError.connectionFailed)
+        default:
+            break
+        }
+        onConnectionStateChanged?(state)
+    }
+
     func startReading() {
-        print("IMAPSocket: 开始读取数据")
         readNextChunk()
     }
 
@@ -2367,8 +2531,10 @@ final class IMAPSocket: @unchecked Sendable {
             guard let self = self else { return }
 
             if let data = data, !data.isEmpty {
-                self.responseData.append(data)
-                self.processData()
+                self.lock.lock()
+                self.buffer.append(data)
+                self.lock.unlock()
+                self.deliverCompletedResponses()
             }
 
             if !isComplete && error == nil {
@@ -2377,137 +2543,297 @@ final class IMAPSocket: @unchecked Sendable {
         }
     }
 
-    private func processData() {
-        if self.isReadingGreeting {
-            if let str = String(data: self.responseData, encoding: .utf8),
-               (str.contains("OK") || str.contains("BYE")) {
-                self.isReadingGreeting = false
-                if let cont = self.greetingContinuation {
-                    self.greetingContinuation = nil
-                    cont.resume(returning: str)
+    // MARK: 响应完成判定（字节级、字面量感知）
+
+    /// 在缓冲区中查找一条完整响应的结束偏移。
+    /// - Parameter expectedTag: 期望的 tag（如 "A007"）；nil 表示等待服务器问候语（任意 `* ` 开头的行）。
+    private func scanResponseEnd(in bytes: Data, expectedTag: String?) -> Int? {
+        let tagBytes: [UInt8]? = expectedTag.map { Array($0.utf8) }
+        var literalRemaining = 0
+        var lineStart = bytes.startIndex
+        var i = bytes.startIndex
+
+        while i < bytes.endIndex {
+            if literalRemaining > 0 {
+                let available = bytes.distance(from: i, to: bytes.endIndex)
+                let skip = min(literalRemaining, available)
+                i = bytes.index(i, offsetBy: skip)
+                literalRemaining -= skip
+                if literalRemaining > 0 { return nil }
+                lineStart = i
+                continue
+            }
+
+            if bytes[i] == 0x0A {  // \n
+                var lineEnd = i
+                if lineEnd > lineStart && bytes[bytes.index(before: lineEnd)] == 0x0D {
+                    lineEnd = bytes.index(before: lineEnd)
                 }
-            }
-        }
+                let line = bytes[lineStart..<lineEnd]
 
-        self.checkForCompleteResponses()
+                if let literal = trailingLiteralCount(in: line) {
+                    literalRemaining = literal
+                } else if isFinalLine(line, tagBytes: tagBytes) {
+                    return bytes.distance(from: bytes.startIndex, to: bytes.index(after: i))
+                }
+                lineStart = bytes.index(after: i)
+            }
+            i = bytes.index(after: i)
+        }
+        return nil
     }
 
-    private func checkForCompleteResponses() {
-        guard let responseStr = String(data: responseData, encoding: .utf8) else { return }
-
-        // 使用线程锁保护 pendingContinuations
-        var tagToRemove: Int?
-        var continuation: CheckedContinuation<String, Error>?
-
-        lock.lock()
-        for (tagNum, cont) in pendingContinuations {
-            let tagPrefix = String(format: "A%03d", tagNum)
-
-            // 简化逻辑：直接检查是否有 untagged 数据 + tag 响应
-            // 1. untagged 数据：以 * 开头
-            // 2. tag 响应：以 "AXXX OK" 或 "AXXX NO" 或 "AXXX BAD" 结尾（跨行）
-            let hasUntagged = responseStr.contains("\n* ") || responseStr.hasPrefix("* ")
-            let hasTagResponse = responseStr.contains("\(tagPrefix) OK") ||
-                                  responseStr.contains("\(tagPrefix) NO") ||
-                                  responseStr.contains("\(tagPrefix) BAD")
-
-            if hasUntagged && hasTagResponse {
-                tagToRemove = tagNum
-                continuation = cont
-                break
+    /// 行尾若为 `{N}` 或 `{N+}`，返回随后的字面量字节数
+    private func trailingLiteralCount(in line: Data.SubSequence) -> Int? {
+        guard let last = line.last, last == UInt8(ascii: "}") else { return nil }
+        var digits: [UInt8] = []
+        var seenPlus = false
+        var idx = line.index(before: line.endIndex)
+        while idx > line.startIndex {
+            idx = line.index(before: idx)
+            let b = line[idx]
+            if b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") {
+                digits.insert(b, at: 0)
+            } else if b == UInt8(ascii: "+") && digits.isEmpty && !seenPlus {
+                seenPlus = true  // LITERAL+ 语法 {N+}，'+' 紧邻 '}'
+            } else if b == UInt8(ascii: "{") {
+                guard !digits.isEmpty, let count = Int(String(decoding: digits, as: UTF8.self)) else { return nil }
+                return count
+            } else {
+                return nil
             }
         }
-        lock.unlock()
+        return nil
+    }
 
-        if let tagNum = tagToRemove, let cont = continuation {
+    /// 是否是响应的结束行：greeting 为 `* ` 开头；命令为 `TAG OK/NO/BAD`
+    private func isFinalLine(_ line: Data.SubSequence, tagBytes: [UInt8]?) -> Bool {
+        guard let tagBytes else {
+            return line.count >= 2 && line.first == UInt8(ascii: "*") && line[line.index(after: line.startIndex)] == UInt8(ascii: " ")
+        }
+        guard line.count >= tagBytes.count + 3 else { return false }
+        var idx = line.startIndex
+        for b in tagBytes {
+            guard line[idx] == b else { return false }
+            idx = line.index(after: idx)
+        }
+        guard line[idx] == UInt8(ascii: " ") else { return false }
+        idx = line.index(after: idx)
+        let rest = line[idx...]
+        let statuses: [[UInt8]] = [Array("OK".utf8), Array("NO".utf8), Array("BAD".utf8)]
+        for status in statuses {
+            if rest.count >= status.count {
+                var matches = true
+                var j = rest.startIndex
+                for b in status {
+                    if rest[j] != b && rest[j] != b + 32 { matches = false; break }  // 容忍小写
+                    j = rest.index(after: j)
+                }
+                if matches { return true }
+            }
+        }
+        return false
+    }
+
+    /// UTF-8 优先；失败则 Latin-1 逐字节无损映射，保证协议结构可解析、原始字节可还原
+    private func decodeResponse(_ data: Data) -> String {
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        return String(data: data, encoding: .isoLatin1) ?? String(decoding: data, as: UTF8.self)
+    }
+
+    private func deliverCompletedResponses() {
+        while true {
             lock.lock()
-            pendingContinuations.removeValue(forKey: tagNum)
+            let expectedTag: String?
+            if awaitingGreeting && greetingContinuation != nil {
+                expectedTag = nil
+            } else if let tag = pendingTag, pendingContinuation != nil {
+                expectedTag = tag
+            } else {
+                lock.unlock()
+                return
+            }
+
+            guard let end = scanResponseEnd(in: buffer, expectedTag: expectedTag) else {
+                lock.unlock()
+                return
+            }
+
+            let responseData = buffer.prefix(end)
+            buffer.removeFirst(end)
+
+            let continuation: CheckedContinuation<String, Error>
+            if expectedTag == nil {
+                continuation = greetingContinuation!
+                greetingContinuation = nil
+                awaitingGreeting = false
+            } else {
+                continuation = pendingContinuation!
+                pendingContinuation = nil
+                pendingTag = nil
+            }
             lock.unlock()
-            cont.resume(returning: responseStr)
-            responseData = Data()
+
+            continuation.resume(returning: decodeResponse(Data(responseData)))
         }
     }
 
+    /// 等待服务器问候语
     func readResponse() async throws -> String {
-        // 不要直接返回缓存数据！必须等待匹配的 tag 响应
-        // 否则会返回错误命令的响应
         return try await withCheckedThrowingContinuation { [weak self] (continuation: CheckedContinuation<String, Error>) in
             guard let self = self else {
                 continuation.resume(throwing: IMAPError.connectionFailed)
                 return
             }
+            self.lock.lock()
+            if self.closed {
+                self.lock.unlock()
+                continuation.resume(throwing: IMAPError.connectionFailed)
+                return
+            }
+            self.greetingContinuation = continuation
+            self.lock.unlock()
 
-            if self.isReadingGreeting {
-                self.greetingContinuation = continuation
+            self.queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                if let cont = self.greetingContinuation {
+                    self.greetingContinuation = nil
+                    self.lock.unlock()
+                    cont.resume(throwing: IMAPError.receiveFailed)
+                    self.connection?.cancel()
+                } else {
+                    self.lock.unlock()
+                }
+            }
+            self.deliverCompletedResponses()
+        }
+    }
+
+    // MARK: 命令串行化
+
+    private func acquireCommandSlot() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if closed {
+                lock.unlock()
+                continuation.resume(throwing: IMAPError.notConnected)
+                return
+            }
+            if !commandBusy {
+                commandBusy = true
+                lock.unlock()
+                continuation.resume()
             } else {
-                self.pendingContinuations[self.tag] = continuation
+                commandWaiters.append(continuation)
+                lock.unlock()
             }
         }
     }
 
-    func sendCommand(_ command: String) async throws -> String {
-        // 使用 withLock 在异步上下文中安全地保护 tag 递增（避免 async 上下文直接调用 lock/unlock）
-        // 使用 IMAP 标准格式 A001, A002 等
-        let (currentTag, fullCommand): (Int, String) = lock.withLock {
-            tag += 1
-            let tagString = String(format: "A%03d", tag)
-            return (tag, "\(tagString) \(command)\r\n")
+    private func releaseCommandSlot() {
+        lock.lock()
+        if !commandWaiters.isEmpty {
+            let next = commandWaiters.removeFirst()
+            lock.unlock()
+            next.resume()
+        } else {
+            commandBusy = false
+            lock.unlock()
         }
+    }
+
+    func sendCommand(_ command: String, timeout: TimeInterval = 60) async throws -> String {
+        try await acquireCommandSlot()
+        defer { releaseCommandSlot() }
+
+        let tagString: String = lock.withLock {
+            tag += 1
+            return String(format: "A%03d", tag)
+        }
+        let fullCommand = "\(tagString) \(command)\r\n"
 
         guard let data = fullCommand.data(using: .utf8) else {
             throw IMAPError.sendFailed
         }
 
-        // 创建超时 continuation
         return try await withCheckedThrowingContinuation { [weak self] (continuation: CheckedContinuation<String, Error>) in
             guard let self = self else {
                 continuation.resume(throwing: IMAPError.connectionFailed)
                 return
             }
 
-            // 使用线程锁保护 pendingContinuations
             self.lock.lock()
-            self.pendingContinuations[currentTag] = continuation
+            if self.closed {
+                self.lock.unlock()
+                continuation.resume(throwing: IMAPError.notConnected)
+                return
+            }
+            self.pendingTag = tagString
+            self.pendingContinuation = continuation
             self.lock.unlock()
 
-            // 设置超时（使用锁保护）
-            self.queue.asyncAfter(deadline: .now() + 60) { [weak self] in
+            self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 guard let self = self else { return }
                 self.lock.lock()
-                if let cont = self.pendingContinuations.removeValue(forKey: currentTag) {
+                if self.pendingTag == tagString, let cont = self.pendingContinuation {
+                    self.pendingContinuation = nil
+                    self.pendingTag = nil
                     self.lock.unlock()
                     cont.resume(throwing: IMAPError.receiveFailed)
+                    // 超时后无法确定连接同步状态，主动断开触发上层重连
+                    self.connection?.cancel()
                 } else {
                     self.lock.unlock()
                 }
             }
 
-            // 发送命令
             self.connection?.send(content: data, completion: .contentProcessed { [weak self] error in
-                if let error = error {
-                    print("IMAP Send error: \(error)")
-                    guard let self = self else { return }
+                guard let self = self else { return }
+                if error != nil {
                     self.lock.lock()
-                    if let cont = self.pendingContinuations.removeValue(forKey: currentTag) {
+                    if self.pendingTag == tagString, let cont = self.pendingContinuation {
+                        self.pendingContinuation = nil
+                        self.pendingTag = nil
                         self.lock.unlock()
                         cont.resume(throwing: IMAPError.sendFailed)
                     } else {
                         self.lock.unlock()
                     }
+                } else {
+                    // 命令已发出，响应在 deliverCompletedResponses 中匹配
+                    self.deliverCompletedResponses()
                 }
-                // 响应会在 checkForCompleteResponses 中处理
             })
         }
     }
 
+    /// 让所有挂起的等待方以错误结束（连接断开/关闭时调用）
+    private func failAllPending(with error: IMAPError) {
+        lock.lock()
+        let pendingCont = pendingContinuation
+        pendingContinuation = nil
+        pendingTag = nil
+        let greetingCont = greetingContinuation
+        greetingContinuation = nil
+        let waiters = commandWaiters
+        commandWaiters.removeAll()
+        buffer = Data()
+        lock.unlock()
+
+        pendingCont?.resume(throwing: error)
+        greetingCont?.resume(throwing: error)
+        waiters.forEach { $0.resume(throwing: error) }
+    }
+
     func close() {
+        lock.lock()
+        closed = true
+        lock.unlock()
+
+        failAllPending(with: IMAPError.connectionFailed)
         connection?.cancel()
         connection = nil
-        responseData = Data()
-        pendingContinuations.values.forEach { $0.resume(returning: "") }
-        pendingContinuations.removeAll()
-        greetingContinuation?.resume(returning: "")
-        greetingContinuation = nil
     }
 }
 

@@ -21,13 +21,11 @@ class SMTPEmailService: ObservableObject {
     private(set) var savedEmail: String = ""
 
     // MARK: - 日志
-    private let osLogger = OSLog(subsystem: "com.mailai.app", category: "SMTP")
-
     private func smtpLog(_ message: String) {
+        // 仅调试构建输出：日志包含收件人/账号交互，不能进入 Release 的系统日志
+        #if DEBUG
         NSLog("[SMTP] %@", message)
-        os_log("[SMTP] %{public}s", log: osLogger, type: .default, message)
-        fflush(stdout)
-        FileHandle.standardError.write((("[SMTP] " + message + "\n").data(using: .utf8)!))
+        #endif
     }
 
     // MARK: - 连接
@@ -157,42 +155,65 @@ class SMTPEmailService: ObservableObject {
         // MAIL FROM
         let fromResponse = try await socket!.sendCommand("MAIL FROM:<\(currentEmail)>")
         smtpLog("sendEmail: MAIL FROM 响应: \(fromResponse.prefix(100))")
-        if !fromResponse.contains("250") {
+        if !fromResponse.hasPrefix("250") {
             throw SMTPError.sendFailed
         }
 
-        // RCPT TO
-        let toResponse = try await socket!.sendCommand("RCPT TO:<\(to)>")
-        if !toResponse.contains("250") {
-            throw SMTPError.sendFailed
-        }
+        // 所有收件人（To/Cc/Bcc 均支持逗号分隔多个地址）；Bcc 只投递、不出现在邮件头
+        var recipients = splitAddresses(to)
+        recipients += splitAddresses(cc)
+        recipients += splitAddresses(bcc)
+        guard !recipients.isEmpty else { throw SMTPError.sendFailed }
 
-        // CC
-        if let cc = cc, !cc.isEmpty {
-            let ccResponse = try await socket!.sendCommand("RCPT TO:<\(cc)>")
-            if !ccResponse.contains("250") {
+        for recipient in recipients {
+            let rcptResponse = try await socket!.sendCommand("RCPT TO:<\(recipient)>")
+            if !rcptResponse.hasPrefix("250") && !rcptResponse.hasPrefix("251") {
                 throw SMTPError.sendFailed
             }
         }
 
         // DATA
         let dataResponse = try await socket!.sendCommand("DATA")
-        if !dataResponse.contains("354") {
+        if !dataResponse.hasPrefix("354") {
             throw SMTPError.sendFailed
         }
 
-        // 构建邮件内容
+        // 构建邮件内容（CRLF 规范化 + dot-stuffing，防止正文中的 "." 行提前终止 DATA）
         let emailContent = buildEmailContent(email: email, to: to, cc: cc)
+        let wireContent = dotStuffed(normalizeCRLF(emailContent))
 
-        // 发送邮件内容
-        let sendResponse = try await socket!.sendCommand(emailContent + "\r\n.")
-        if !sendResponse.contains("250") {
+        // 发送邮件内容（以单独的 "." 行结束）
+        let sendResponse = try await socket!.sendCommand(wireContent + "\r\n.")
+        if !sendResponse.hasPrefix("250") {
             throw SMTPError.sendFailed
         }
     }
 
+    /// 拆分逗号/分号分隔的多个地址
+    private func splitAddresses(_ raw: String?) -> [String] {
+        guard let raw else { return [] }
+        return raw
+            .components(separatedBy: CharacterSet(charactersIn: ",;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 把裸 \n / \r 统一为 \r\n
+    private func normalizeCRLF(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\r\n")
+    }
+
+    /// RFC 5321 4.5.2：正文中以 "." 开头的行需要再前置一个 "."
+    private func dotStuffed(_ text: String) -> String {
+        text.components(separatedBy: "\r\n")
+            .map { $0.hasPrefix(".") ? "." + $0 : $0 }
+            .joined(separator: "\r\n")
+    }
+
     /// 发送简单文本邮件
-    func sendSimpleEmail(to: String, subject: String, body: String, cc: String? = nil) async throws {
+    func sendSimpleEmail(to: String, subject: String, body: String, cc: String? = nil, bcc: String? = nil) async throws {
         let email = Email(
             id: UUID().uuidString,
             messageId: UUID().uuidString,
@@ -211,7 +232,7 @@ class SMTPEmailService: ObservableObject {
             attachmentsData: []
         )
 
-        try await sendEmail(email, to: to, cc: cc)
+        try await sendEmail(email, to: to, cc: cc, bcc: bcc)
     }
 
     /// 构建邮件内容
@@ -237,14 +258,36 @@ class SMTPEmailService: ObservableObject {
         content += "Date: \(dateString)\r\n"
         content += "MIME-Version: 1.0\r\n"
         content += "Content-Type: text/plain; charset=UTF-8\r\n"
-        content += "Content-Transfer-Encoding: 7bit\r\n"
-        content += "Message-ID: <\(email.messageId)>\r\n"
-        content += "\r\n"
 
-        // 添加邮件正文
-        content += email.body
+        let domain = currentEmail.split(separator: "@").last.map(String.init) ?? "mailai.app"
+        content += "Message-ID: <\(email.messageId)@\(domain)>\r\n"
+
+        // 非 ASCII 正文用 base64 传输（声明 7bit 却发 8bit 字节会被部分服务器拒收或产生乱码）
+        let bodyIsASCII = email.body.unicodeScalars.allSatisfy { $0.isASCII }
+        if bodyIsASCII {
+            content += "Content-Transfer-Encoding: 7bit\r\n"
+            content += "\r\n"
+            content += email.body
+        } else {
+            content += "Content-Transfer-Encoding: base64\r\n"
+            content += "\r\n"
+            content += base64Body(email.body)
+        }
 
         return content
+    }
+
+    /// 正文 base64 编码并按 76 字符折行（RFC 2045）
+    private func base64Body(_ body: String) -> String {
+        let encoded = Data(body.utf8).base64EncodedString()
+        var lines: [String] = []
+        var index = encoded.startIndex
+        while index < encoded.endIndex {
+            let end = encoded.index(index, offsetBy: 76, limitedBy: encoded.endIndex) ?? encoded.endIndex
+            lines.append(String(encoded[index..<end]))
+            index = end
+        }
+        return lines.joined(separator: "\r\n")
     }
 
     /// 对邮件主题进行 MIME 编码
@@ -487,7 +530,8 @@ final class SMTPSocket: @unchecked Sendable {
         connection?.cancel()
         connection = nil
         responseData = Data()
-        continuation?.resume(returning: "")
+        // 连接已关闭，挂起的等待方必须以错误结束，不能拿到空响应误当成功/失败继续走
+        continuation?.resume(throwing: SMTPError.connectionFailed)
         continuation = nil
     }
 }

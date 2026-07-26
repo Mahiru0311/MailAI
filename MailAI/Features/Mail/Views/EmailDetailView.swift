@@ -71,8 +71,8 @@ struct EmailDetailView: View {
                     EmailBodyView(emailContent: email.body)
                 }
 
-                // 附件区域
-                if email.hasAttachments {
+                // 附件区域（只在有真实附件数据时渲染）
+                if !email.attachmentsData.isEmpty {
                     AttachmentsSection(
                         attachments: email.attachmentsData,
                         ocrService: ocrService,
@@ -151,7 +151,13 @@ struct EmailDetailView: View {
                 await loadEmailContent()
                 NSLog("[EmailDetailView] 加载完成")
             }
-            email.isRead = true
+            // 标记已读：本地立即生效，并同步到服务器（失败静默，本地保持已读）
+            if !email.isRead {
+                email.isRead = true
+                Task {
+                    try? await EmailService.shared.markAsRead(email.id)
+                }
+            }
         }
         .onDisappear {
             NSLog("[EmailDetailView] onDisappear: 取消所有 AI 任务")
@@ -511,8 +517,19 @@ struct ExtractedTodosSection: View {
     }
 
     private func saveAllToCalendar() {
-        for todo in todos {
-            calendarEventCreated.insert(todo.id.uuidString)
+        // 串行创建日历事件，避免并发触发多次权限弹窗
+        Task {
+            for todo in todos where !calendarEventCreated.contains(todo.id.uuidString) {
+                do {
+                    // 真正创建日历事件（内部会申请日历权限），成功后才更新 UI 状态
+                    _ = try await reminderService.createCalendarEvent(for: todo)
+                    _ = await MainActor.run {
+                        calendarEventCreated.insert(todo.id.uuidString)
+                    }
+                } catch {
+                    print("添加日历事件失败: \(error)")
+                }
+            }
         }
     }
 
@@ -1007,6 +1024,7 @@ struct FlowLayout: Layout {
 
 struct TranslationSection: View {
     let translation: String
+    @State private var showCopied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1018,8 +1036,9 @@ struct TranslationSection: View {
 
                 Spacer()
 
-                Button(action: {}) {
-                    Image(systemName: "doc.on.doc")
+                Button(action: copyTranslation) {
+                    Image(systemName: showCopied ? "checkmark" : "doc.on.doc")
+                        .foregroundColor(showCopied ? .green : .accentColor)
                 }
             }
 
@@ -1030,6 +1049,16 @@ struct TranslationSection: View {
         .padding()
         .background(Color(hex: "#AF52DE").opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .alert("已复制", isPresented: $showCopied) {
+            Button("好", role: .cancel) { }
+        } message: {
+            Text("翻译结果已复制到剪贴板")
+        }
+    }
+
+    private func copyTranslation() {
+        UIPasteboard.general.string = translation
+        showCopied = true
     }
 }
 
@@ -1137,6 +1166,21 @@ struct AIResultsSection: View {
             // 翻译结果
             if let translation = viewModel.translation, !translation.isEmpty {
                 TranslationSection(translation: translation)
+            }
+
+            // AI 操作错误（例如未配置 OpenAI Key 时翻译会抛错，必须让用户看到原因）
+            if let error = viewModel.error, !isAnyLoading {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundColor(.orange)
+                    Text(error.localizedDescription)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             // 智能回复结果
@@ -1270,10 +1314,12 @@ struct SmartReplyRow: View {
                         }
                         .foregroundColor(toneColor)
 
-                        // 置信度
-                        Text("\(Int(reply.confidence * 100))%")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
+                        // 模板回复明确标注，不再显示无意义的置信度数字
+                        if reply.isTemplate {
+                            Text("模板")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
 
@@ -1297,6 +1343,8 @@ struct SmartReplyRow: View {
 struct EmailBodyView: View {
     let emailContent: String
     @Environment(\.colorScheme) private var colorScheme
+    // HTML 内容高度，由 WKWebView 加载完成后回传，用于在 ScrollView 中撑开 frame
+    @State private var htmlContentHeight: CGFloat = 100
 
     var body: some View {
         if emailContent.contains("<") && emailContent.contains(">") {
@@ -1311,7 +1359,8 @@ struct EmailBodyView: View {
 
             if isHTML {
                 // 使用 WKWebView 渲染 HTML，支持超链接点击
-                HTMLContentView(html: emailContent, isDarkMode: colorScheme == .dark)
+                HTMLContentView(html: emailContent, isDarkMode: colorScheme == .dark, contentHeight: $htmlContentHeight)
+                    .frame(height: htmlContentHeight)
             } else {
                 // 纯文本（但可能包含特殊字符）
                 TextWithLinksView(text: emailContent)
@@ -1368,6 +1417,8 @@ struct TextWithLinksView: View {
 struct HTMLContentView: UIViewRepresentable {
     let html: String
     var isDarkMode: Bool = false
+    // 内容高度回传：嵌在 ScrollView 中时由外层撑开 frame，避免高度塌陷
+    @Binding var contentHeight: CGFloat
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -1379,7 +1430,8 @@ struct HTMLContentView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .clear
-        webView.scrollView.isScrollEnabled = true
+        // 嵌在 ScrollView 中由外层统一滚动，禁用 WebView 自身滚动
+        webView.scrollView.isScrollEnabled = false
         webView.scrollView.backgroundColor = .clear
         webView.navigationDelegate = context.coordinator
         webView.allowsLinkPreview = false
@@ -1396,30 +1448,24 @@ struct HTMLContentView: UIViewRepresentable {
 
         // 构造完整的 HTML 文档
         let fullHTML = buildFullHTML(processedHTML, isDarkMode: isDarkMode)
+
+        // 内容未变化时不重复加载，避免每次 SwiftUI 刷新都触发 loadHTMLString 导致闪烁
+        let htmlHash = fullHTML.hashValue
+        guard context.coordinator.lastLoadedHTMLHash != htmlHash else { return }
+        context.coordinator.lastLoadedHTMLHash = htmlHash
+
         webView.loadHTMLString(fullHTML, baseURL: nil)
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(contentHeight: $contentHeight)
     }
 
     /// 预处理 HTML 内容 - 清理和优化
+    /// 注意：不要对整段 HTML 源码做实体解码——WebView 渲染时会自行解码，
+    /// 预先解码会把正文中的字面 &lt; &amp; 等吞掉
     private func preprocessHTML(_ html: String) -> String {
         var processed = html
-
-        // 0. 只解码最常见的安全 HTML 实体，避免破坏正常内容
-        // 不要解码所有实体，因为这可能破坏已经正确解码的内容
-        let safeReplacements: [(String, String)] = [
-            ("&amp;", "&"),    // & 符号必须解码
-            ("&lt;", "<"),    // 小于号
-            ("&gt;", ">"),    // 大于号
-            ("&quot;", "\""), // 双引号
-            ("&apos;", "'"),  // 单引号
-            ("&nbsp;", " "),  // 不间断空格
-        ]
-        for (entity, char) in safeReplacements {
-            processed = processed.replacingOccurrences(of: entity, with: char)
-        }
 
         // 1. 移除危险的脚本和事件处理器
         let dangerousPatterns = [
@@ -1460,10 +1506,11 @@ struct HTMLContentView: UIViewRepresentable {
             )
         }
 
-        // 4. 处理内嵌图片 (cid:) - 添加占位符提示
+        // 4. 处理内嵌图片 (cid:) - IMAP 内嵌资源下载未实现，
+        // 替换为 1x1 透明像素 data URI 占位，不请求任何第三方外链
         processed = processed.replacingOccurrences(
             of: "src=\"cid:",
-            with: "src=\"https://via.placeholder.com/300x200?text=Embedded+Image\" data-cid=\""
+            with: "src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7\" data-cid=\""
         )
 
         // 5. 清理多余的空白和换行
@@ -1724,34 +1771,8 @@ struct HTMLContentView: UIViewRepresentable {
             \(html)
             <script>
                 (function() {
-                    // 解码 HTML 实体（包括 Unicode 编码）
-                    function decodeHTMLEntities(text) {
-                        var textarea = document.createElement('textarea');
-                        textarea.innerHTML = text;
-                        return textarea.value;
-                    }
-
-                    // 尝试解码页面中的文本节点
-                    function decodeTextNodes(node) {
-                        if (node.nodeType === Node.TEXT_NODE) {
-                            var decoded = decodeHTMLEntities(node.textContent);
-                            if (decoded !== node.textContent) {
-                                node.textContent = decoded;
-                            }
-                        } else if (node.nodeType === Node.ELEMENT_NODE) {
-                            // 跳过 script 和 style 标签
-                            if (node.tagName !== 'SCRIPT' && node.tagName !== 'STYLE') {
-                                for (var i = 0; i < node.childNodes.length; i++) {
-                                    decodeTextNodes(node.childNodes[i]);
-                                }
-                            }
-                        }
-                    }
-
-                    // 页面加载后解码所有文本
-                    if (document.body) {
-                        decodeTextNodes(document.body);
-                    }
+                    // 注意：不要在这里对文本节点做二次实体解码，
+                    // 浏览器解析 HTML 时已完成解码，重复解码会吞掉正文中的字面 < & 等字符
 
                     // 处理所有链接点击事件
                     document.addEventListener('click', function(e) {
@@ -1793,6 +1814,14 @@ struct HTMLContentView: UIViewRepresentable {
 
     class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         weak var webView: WKWebView?
+        // 上次加载的 HTML 哈希，内容未变时跳过重新加载
+        var lastLoadedHTMLHash: Int?
+        // 内容高度回传给 SwiftUI
+        private let contentHeight: Binding<CGFloat>
+
+        init(contentHeight: Binding<CGFloat>) {
+            self.contentHeight = contentHeight
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             // 阻止 webView 内部导航，只允许首次加载
@@ -1810,7 +1839,18 @@ struct HTMLContentView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            // 页面加载完成
+            // 页面加载完成后读取内容高度，回传给 SwiftUI 撑开 frame
+            webView.evaluateJavaScript("document.body.scrollHeight") { [weak self] result, _ in
+                guard let self = self,
+                      let height = (result as? NSNumber).map({ CGFloat(truncating: $0) }),
+                      height > 0 else { return }
+                DispatchQueue.main.async {
+                    // 高度变化超过 1pt 才更新，避免反复触发布局
+                    if abs(self.contentHeight.wrappedValue - height) > 1 {
+                        self.contentHeight.wrappedValue = height
+                    }
+                }
+            }
         }
 
         // WKScriptMessageHandler - 接收 JavaScript 消息
@@ -1889,40 +1929,15 @@ struct AttachmentsSection: View {
                 }
             }
 
-            if attachments.isEmpty {
-                // 使用模拟数据展示附件
+            ForEach(attachments) { attachment in
                 AttachmentRow(
-                    name: "document.pdf",
-                    size: "2.3 MB",
-                    type: "pdf",
-                    isOCRSupported: true,
-                    isOCRLoading: false
+                    name: attachment.filename,
+                    size: attachment.sizeFormatted,
+                    type: ocrType(for: attachment),
+                    isOCRSupported: isOCRAvailable(for: attachment),
+                    isOCRLoading: ocrLoadingAttachment == attachment.id
                 ) {
-                    // PDF OCR - 使用模拟数据
-                    onOCRSelect(Attachment(id: "mock1", filename: "document.pdf", mimeType: "application/pdf", size: 2400000))
-                }
-
-                AttachmentRow(
-                    name: "image.png",
-                    size: "1.1 MB",
-                    type: "image",
-                    isOCRSupported: true,
-                    isOCRLoading: false
-                ) {
-                    // 图片 OCR - 使用模拟数据
-                    onOCRSelect(Attachment(id: "mock2", filename: "image.png", mimeType: "image/png", size: 1100000))
-                }
-            } else {
-                ForEach(attachments) { attachment in
-                    AttachmentRow(
-                        name: attachment.filename,
-                        size: attachment.sizeFormatted,
-                        type: ocrType(for: attachment),
-                        isOCRSupported: isOCRAvailable(for: attachment),
-                        isOCRLoading: ocrLoadingAttachment == attachment.id
-                    ) {
-                        onOCRSelect(attachment)
-                    }
+                    onOCRSelect(attachment)
                 }
             }
         }
@@ -1995,9 +2010,10 @@ struct AttachmentRow: View {
                 .buttonStyle(.plain)
             }
 
-            Button(action: {}) {
-                Image(systemName: "arrow.down.circle")
-            }
+            // IMAP 附件下载尚未实现，展示禁用态说明而非假装可用的按钮
+            Text("暂不支持下载")
+                .font(.caption2)
+                .foregroundColor(.secondary)
         }
     }
 }
@@ -2173,50 +2189,12 @@ struct OCRResultView: View {
         errorMessage = nil
         recognizedText = ""
 
-        // 模拟 OCR 处理（实际项目中会从服务器下载附件并处理）
-        // 这里我们使用模拟数据来演示功能
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-
-        // 根据文件类型返回模拟 OCR 结果
-        if attachment.mimeType.contains("pdf") {
-            recognizedText = """
-            项目评审会议议程
-
-            日期：2024年3月15日
-            时间：下午3:00 - 5:00
-            地点：会议室A
-
-            议程安排：
-            1. 项目进度汇报 (15:00 - 15:30)
-            2. 技术方案讨论 (15:30 - 16:30)
-            3. 下一步计划确认 (16:30 - 17:00)
-
-            参会人员：
-            - 项目组全体成员
-            - 技术评审专家
-            - 产品经理
-
-            请提前准备相关材料！
-            """
-            detectedLanguages = ["中文 (简体)"]
-        } else {
-            recognizedText = """
-            MailAI 智能邮件管理
-
-            基于大模型的邮件管理应用
-
-            功能特点：
-            • 智能待办提取
-            • 自动邮件摘要
-            • 多语言即时翻译
-            • 邮件时间胶囊
-
-            保护隐私 · 本地处理
-            """
-            detectedLanguages = ["中文 (简体)", "英文"]
+        // IMAP 附件下载尚未实现，拿不到附件内容就无法做真实 OCR，
+        // 如实提示用户，而不是返回写死的假识别结果
+        await MainActor.run {
+            errorMessage = "附件内容下载功能尚未实现，暂时无法进行文字识别"
+            isLoading = false
         }
-
-        isLoading = false
     }
 
     private func copyText() {

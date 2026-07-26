@@ -60,27 +60,22 @@ struct MailAIProvider: TimelineProvider {
 
     // MARK: - 从 App Groups 加载数据
 
+    // 读不到共享数据时显示空态，绝不能把示例假邮件当真实数据展示
     private func loadRecentEmails() -> [MailWidgetEmail] {
         guard let sharedDefaults = UserDefaults(suiteName: "group.com.mailai.app"),
               let data = sharedDefaults.data(forKey: "widget_emails"),
               let emails = try? JSONDecoder().decode([MailWidgetEmail].self, from: data) else {
-            return MailWidgetData.sampleEmails
+            return []
         }
         return Array(emails.prefix(5))
     }
 
     private func loadUnreadCount() -> Int {
-        guard let sharedDefaults = UserDefaults(suiteName: "group.com.mailai.app") else {
-            return 3
-        }
-        return sharedDefaults.integer(forKey: "widget_unread_count")
+        UserDefaults(suiteName: "group.com.mailai.app")?.integer(forKey: "widget_unread_count") ?? 0
     }
 
     private func loadPendingTodos() -> Int {
-        guard let sharedDefaults = UserDefaults(suiteName: "group.com.mailai.app") else {
-            return 2
-        }
-        return sharedDefaults.integer(forKey: "widget_pending_todos")
+        UserDefaults(suiteName: "group.com.mailai.app")?.integer(forKey: "widget_pending_todos") ?? 0
     }
 }
 
@@ -153,7 +148,7 @@ struct SmallWidgetView: View {
                         .foregroundColor(.secondary)
                 }
 
-                Text("封未读邮件")
+                Text("\(entry.unreadCount) 封未读邮件")
                     .font(.headline)
                     .fontWeight(.bold)
             }

@@ -48,20 +48,14 @@ struct MailboxView: View {
             return email1.id < email2.id
         }
 
-        // 调试日志
-        if !sortedEmails.isEmpty && refreshVersion % 10 == 0 {
-            print("[MailboxView] 邮件排序: 最旧日期=\(sortedEmails.last?.date.description ?? "nil")")
-            print("[MailboxView] 邮件排序: 最新日期=\(sortedEmails.first?.date.description ?? "nil")")
-            print("[MailboxView] 邮件排序: 总数=\(sortedEmails.count)")
-        }
-
         if searchText.isEmpty {
             return sortedEmails
         }
+        // 搜索只匹配主题和发件人，避免每次渲染对所有正文做包含扫描
         return sortedEmails.filter {
             $0.subject.localizedCaseInsensitiveContains(searchText) ||
             $0.senderName.localizedCaseInsensitiveContains(searchText) ||
-            $0.body.localizedCaseInsensitiveContains(searchText)
+            $0.senderEmail.localizedCaseInsensitiveContains(searchText)
         }
     }
 
@@ -119,6 +113,7 @@ struct MailboxView: View {
                         isSelectionMode: $isSelectionMode,
                         selectedEmails: $selectedEmails,
                         onRefresh: syncEmails,
+                        onMarkAllAsRead: markAllAsRead,
                         onLoadMore: loadMoreEmails,
                         isLoadingMore: isLoadingMore,
                         hasMoreEmails: hasMoreEmails
@@ -193,9 +188,9 @@ struct MailboxView: View {
             }
             .onChange(of: selectedFolder) { _, newFolder in
                 // 切换文件夹时，自动同步该文件夹的邮件
+                // 未读数在同步成功后统一刷新，避免与同步竞争 IMAP 连接
                 print("[MailboxView] 文件夹切换到 \(newFolder.displayName)，开始同步...")
                 syncEmails()
-                loadUnreadCounts()
             }
             .sheet(isPresented: $showingCompose) {
                 ComposeView()
@@ -225,10 +220,10 @@ struct MailboxView: View {
             }
             .onAppear {
                 // 如果已认证，直接尝试同步邮件（会内部重新连接）
+                // 未读数在同步成功后统一刷新，避免与同步竞争 IMAP 连接
                 if authViewModel.isAuthenticated {
                     print("[MailboxView] 已认证，尝试同步邮件...")
                     syncEmails()
-                    loadUnreadCounts()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .emailLoginSuccess)) { _ in
@@ -280,15 +275,31 @@ struct MailboxView: View {
     }
 
     private func toggleStar(_ email: Email) {
-        email.isStarred.toggle()
+        let willStar = !email.isStarred
+        email.isStarred = willStar
         Task {
-            if email.isStarred {
-                try? await emailService.addStar(email.id)
+            do {
+                if willStar {
+                    try await emailService.addStar(email.id)
+                } else {
+                    // 取消星标也必须同步到服务器，否则下次同步星标会"复活"
+                    try await emailService.removeStar(email.id)
+                }
+            } catch {
+                print("[MailboxView] 同步星标状态失败: \(error)")
+                // 失败时回滚本地状态，保持与服务器一致
+                await MainActor.run {
+                    email.isStarred = !willStar
+                }
             }
         }
     }
 
     private func archiveEmail(_ email: Email) {
+        // 记录原始状态，服务器同步失败时用于回滚
+        let previousFolder = email.folder
+        let previousArchived = email.isArchived
+
         // 如果是从收件箱归档，且邮件未读，需要减少未读数
         if email.folder == .inbox && !email.isRead {
             unreadCounts[.inbox, default: 0] = max(0, (unreadCounts[.inbox] ?? 1) - 1)
@@ -297,11 +308,27 @@ struct MailboxView: View {
         email.isArchived = true
         email.folder = .archive
         Task {
-            try? await emailService.moveEmail(email.id, to: .archive)
+            do {
+                try await emailService.moveEmail(email.id, to: .archive)
+            } catch {
+                print("[MailboxView] 归档同步失败: \(error)")
+                // 失败时回滚本地状态并提示用户
+                await MainActor.run {
+                    email.isArchived = previousArchived
+                    email.folder = previousFolder
+                    if previousFolder == .inbox && !email.isRead {
+                        unreadCounts[.inbox, default: 0] += 1
+                    }
+                    syncError = "归档失败：\(error.localizedDescription)"
+                }
+            }
         }
     }
 
     private func deleteEmail(_ email: Email) {
+        // 记录原始状态，服务器同步失败时用于回滚
+        let previousFolder = email.folder
+
         // 如果是从收件箱删除，且邮件未读，需要减少未读数
         if email.folder == .inbox && !email.isRead {
             unreadCounts[.inbox, default: 0] = max(0, (unreadCounts[.inbox] ?? 1) - 1)
@@ -309,8 +336,39 @@ struct MailboxView: View {
 
         email.folder = .trash
         Task {
-            try? await emailService.deleteEmail(email.id)
+            do {
+                try await emailService.deleteEmail(email.id)
+            } catch {
+                print("[MailboxView] 删除同步失败: \(error)")
+                // 失败时回滚本地状态并提示用户
+                await MainActor.run {
+                    email.folder = previousFolder
+                    if previousFolder == .inbox && !email.isRead {
+                        unreadCounts[.inbox, default: 0] += 1
+                    }
+                    syncError = "删除失败：\(error.localizedDescription)"
+                }
+            }
         }
+    }
+
+    /// 全部标记已读：本地立即生效，并对每封未读邮件并发调用服务端标记
+    private func markAllAsRead() {
+        // "全部已读"作用于整个当前文件夹，不受搜索过滤影响
+        // （否则只标记了过滤结果却把整个文件夹的未读数清零）
+        let folderEmails = emails.filter { $0.folder == selectedFolder }
+        for email in folderEmails where !email.isRead {
+            email.isRead = true
+            Task {
+                do {
+                    try await emailService.markAsRead(email.id)
+                } catch {
+                    print("[MailboxView] 全部已读同步失败: \(email.id), \(error)")
+                }
+            }
+        }
+        // 当前文件夹未读数清零
+        unreadCounts[selectedFolder] = 0
     }
 
     // MARK: - 同步功能
@@ -321,6 +379,8 @@ struct MailboxView: View {
 
         isSyncing = true
         syncError = nil
+        // 本次会话内的首次同步（用于抑制存量邮件的通知风暴）
+        let wasFirstSync = lastSyncDate == nil
 
         Task {
             print("[MailboxView] emailService.isConnected = \(emailService.isConnected)")
@@ -358,6 +418,19 @@ struct MailboxView: View {
                     // 触发 UI 刷新
                     refreshVersion += 1
                     print("[MailboxView] 同步完成! 新增: \(mergeResult.insertedCount), 更新: \(mergeResult.updatedCount), 获取: \(fetchedEmails.count), refreshVersion: \(refreshVersion)")
+
+                    // 对新收到的未读邮件按用户的通知规则推送（服务内部会检查开关/免打扰/文件夹等）。
+                    // 首次同步/大批量导入（如主键迁移后重建）不推送，避免对存量邮件的通知风暴
+                    let isInitialImport = wasFirstSync || mergeResult.insertedCount > 20
+                    let newUnread = mergeResult.insertedEmails.filter { !$0.isRead && $0.folder == .inbox }
+                    if !newUnread.isEmpty && !isInitialImport {
+                        Task {
+                            await EmailNotificationService.shared.sendBatchNotification(for: newUnread)
+                        }
+                    }
+
+                    // 同步完成后再刷新未读数，避免与同步竞争 IMAP 连接
+                    loadUnreadCounts()
                 }
             } catch {
                 print("[MailboxView] 同步失败: \(error)")
@@ -385,6 +458,9 @@ struct MailboxView: View {
                             hasMoreEmails = fetchedEmails.count >= 100
                             totalEmailsInFolder = fetchedEmails.count
                             refreshVersion += 1
+
+                            // 同步完成后再刷新未读数，避免与同步竞争 IMAP 连接
+                            loadUnreadCounts()
                         }
                         reconnected = true
                         print("[MailboxView] 重连后同步完成")
@@ -401,8 +477,7 @@ struct MailboxView: View {
                 if !reconnected {
                     print("[MailboxView] 所有重连尝试都失败了")
                     await MainActor.run {
-                        // 不要立即显示错误，静默等待，下次同步时再尝试
-                        // syncError = "连接断开，请检查网络"
+                        syncError = "连接断开，请检查网络后重试"
                     }
                 }
             }
@@ -421,8 +496,9 @@ struct MailboxView: View {
 
         Task {
             do {
-                let currentCount = emails.count
-                print("[MailboxView] 加载更多邮件, 当前: \(currentCount)")
+                // 分页 offset 必须用当前文件夹的邮件数，不能用全库总数（含其他文件夹）
+                let currentCount = emails.filter { $0.folder == selectedFolder }.count
+                print("[MailboxView] 加载更多邮件, 当前文件夹已有: \(currentCount)")
 
                 // 获取更多邮件
                 let moreEmails = try await emailService.fetchEmails(folder: selectedFolder, limit: 100, offset: currentCount)
@@ -433,9 +509,9 @@ struct MailboxView: View {
                     try? modelContext.save()
 
                     hasMoreEmails = moreEmails.count >= 100
-                    totalEmailsInFolder = emails.count
+                    totalEmailsInFolder = emails.filter { $0.folder == selectedFolder }.count
 
-                    print("[MailboxView] 加载更多完成, 总数: \(emails.count)")
+                    print("[MailboxView] 加载更多完成, 当前文件夹总数: \(totalEmailsInFolder)")
                 }
             } catch {
                 print("[MailboxView] 加载更多失败: \(error)")
@@ -447,10 +523,11 @@ struct MailboxView: View {
         }
     }
 
-    private func upsertFetchedEmails(_ fetchedEmails: [Email]) -> (insertedCount: Int, updatedCount: Int) {
+    private func upsertFetchedEmails(_ fetchedEmails: [Email]) -> (insertedCount: Int, updatedCount: Int, insertedEmails: [Email]) {
         let existingEmailsByID = Dictionary(uniqueKeysWithValues: emails.map { ($0.id, $0) })
         var insertedCount = 0
         var updatedCount = 0
+        var insertedEmails: [Email] = []
 
         for fetchedEmail in fetchedEmails {
             if let existingEmail = existingEmailsByID[fetchedEmail.id] {
@@ -460,10 +537,19 @@ struct MailboxView: View {
             } else {
                 modelContext.insert(fetchedEmail)
                 insertedCount += 1
+                insertedEmails.append(fetchedEmail)
             }
         }
 
-        return (insertedCount, updatedCount)
+        // 一次性迁移：IMAP 主键已从纯 UID 改为 "文件夹#UID"（纯 UID 跨文件夹会撞主键），
+        // 删掉当前文件夹里旧格式的本地记录，避免与新主键的同一封邮件重复显示
+        if emailService.currentProvider != .gmail {
+            for legacy in emails where legacy.folder == selectedFolder && !legacy.id.contains("#") {
+                modelContext.delete(legacy)
+            }
+        }
+
+        return (insertedCount, updatedCount, insertedEmails)
     }
 
     private func merge(_ existingEmail: Email, with incomingEmail: Email) -> Bool {
@@ -481,7 +567,11 @@ struct MailboxView: View {
         assign(\.senderName, incomingEmail.senderName)
         assign(\.senderEmail, incomingEmail.senderEmail)
         assign(\.recipientEmail, incomingEmail.recipientEmail)
-        assign(\.date, incomingEmail.date)
+        // 日期解析失败时的回退值在 1970 附近（相差不到 1 天），
+        // 这种值不覆盖已有日期，避免每次刷新排序都变
+        if abs(incomingEmail.date.timeIntervalSince1970) >= 86_400 {
+            assign(\.date, incomingEmail.date)
+        }
         assign(\.isRead, incomingEmail.isRead)
         assign(\.isStarred, incomingEmail.isStarred)
         assign(\.hasAttachments, incomingEmail.hasAttachments)
@@ -513,8 +603,14 @@ struct MailboxView: View {
     }
 
     private func loadUnreadCounts() {
+        // 只查询当前文件夹与收件箱，避免对全部文件夹串行发 IMAP STATUS/SELECT
+        var foldersToQuery: [EmailFolder] = [selectedFolder]
+        if selectedFolder != .inbox {
+            foldersToQuery.append(.inbox)
+        }
+
         Task {
-            for folder in EmailFolder.allCases {
+            for folder in foldersToQuery {
                 do {
                     let count = try await emailService.getUnreadCount(folder: folder)
                     await MainActor.run {
@@ -523,9 +619,6 @@ struct MailboxView: View {
                     }
                 } catch {
                     print("[MailboxView] 获取 \(folder.rawValue) 未读数失败: \(error)")
-                    await MainActor.run {
-                        unreadCounts[folder] = 0
-                    }
                 }
             }
         }
@@ -561,9 +654,17 @@ struct MailboxView: View {
     private func markSelectedAsStarred() {
         for email in filteredEmails where selectedEmails.contains(email.id) {
             email.isStarred.toggle()
+            let nowStarred = email.isStarred
             Task {
-                if email.isStarred {
-                    try? await emailService.addStar(email.id)
+                do {
+                    // 取消星标同样要同步服务器，否则下次同步会被服务器状态回滚
+                    if nowStarred {
+                        try await emailService.addStar(email.id)
+                    } else {
+                        try await emailService.removeStar(email.id)
+                    }
+                } catch {
+                    await MainActor.run { email.isStarred = !nowStarred }
                 }
             }
         }
@@ -663,6 +764,7 @@ struct MailListView: View {
     @Binding var isSelectionMode: Bool
     @Binding var selectedEmails: Set<String>
     var onRefresh: () -> Void
+    var onMarkAllAsRead: () -> Void
     var onLoadMore: (() -> Void)?
     var isLoadingMore: Bool = false
     var hasMoreEmails: Bool = true
@@ -799,7 +901,7 @@ struct MailListView: View {
 
                         // 快速操作按钮
                         HStack(spacing: 24) {
-                            Button(action: { markAllAsRead() }) {
+                            Button(action: onMarkAllAsRead) {
                                 VStack(spacing: 2) {
                                     Image(systemName: "envelope.open")
                                     Text("全部已读")
@@ -827,12 +929,6 @@ struct MailListView: View {
             selectedEmails.remove(email.id)
         } else {
             selectedEmails.insert(email.id)
-        }
-    }
-
-    private func markAllAsRead() {
-        for email in emails {
-            email.isRead = true
         }
     }
 }

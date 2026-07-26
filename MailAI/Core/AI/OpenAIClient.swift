@@ -38,6 +38,7 @@ enum OpenAIClientError: LocalizedError {
     case invalidResponse
     case missingOutputText
     case invalidStructuredOutput
+    case truncated
     case requestFailed(statusCode: Int, message: String)
 
     var errorDescription: String? {
@@ -52,6 +53,8 @@ enum OpenAIClientError: LocalizedError {
             return "OpenAI 未返回可用文本。"
         case .invalidStructuredOutput:
             return "OpenAI 返回的数据结构不符合预期。"
+        case .truncated:
+            return "邮件内容过长，AI 输出被截断，请缩短内容后重试。"
         case .requestFailed(let statusCode, let message):
             return "OpenAI 请求失败（\(statusCode)）：\(message)"
         }
@@ -118,10 +121,39 @@ final class OpenAIClient {
         let responseText = try await generateText(
             instructions: instructions,
             input: text,
-            maxOutputTokens: max(700, min(text.count * 2, 2400))
+            maxOutputTokens: max(700, min(text.count * 2, 8000))
         )
 
         return responseText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 根据邮件正文生成候选回复（3 条：正式 / 友好 / 简短）
+    func generateReplies(emailBody: String) async throws -> [String] {
+        let instructions = """
+        You are an email copilot generating reply suggestions.
+        Read the email body and return JSON only.
+        Required schema:
+        {"replies":["string"]}
+        Rules:
+        - Return exactly 3 candidate replies written from the recipient's perspective.
+        - The 1st reply must be formal, the 2nd friendly, the 3rd brief.
+        - Write each reply in the same language as the email.
+        - Each reply must be self-contained, polite, and at most 2 sentences.
+        - Do not invent facts that are not in the email.
+        """
+
+        let responseText = try await generateText(
+            instructions: instructions,
+            input: emailBody,
+            maxOutputTokens: 600
+        )
+
+        let payload = try decodeJSON(OpenAIRepliesPayload.self, from: responseText)
+        let replies = payload.replies.compactMap { $0.trimmedNonEmpty }
+        guard !replies.isEmpty else {
+            throw OpenAIClientError.invalidStructuredOutput
+        }
+        return Array(replies.prefix(3))
     }
 
     func extractTodos(from text: String) async throws -> [ExtractedTodo] {
@@ -204,6 +236,12 @@ final class OpenAIClient {
         }
 
         let decoded = try JSONDecoder().decode(OpenAIResponsesResponse.self, from: data)
+
+        // 输出因超出 max_output_tokens 被截断时，明确报错而不是静默返回半截结果
+        if decoded.status == "incomplete" {
+            throw OpenAIClientError.truncated
+        }
+
         let outputText = decoded.output.compactMap { message in
             message.content?.compactMap { contentItem in
                 contentItem.type == "output_text" ? contentItem.text : nil
@@ -382,6 +420,18 @@ private struct OpenAIResponsesRequest: Encodable {
 
 private struct OpenAIResponsesResponse: Decodable {
     let output: [OpenAIOutputMessage]
+    let status: String?
+    let incompleteDetails: OpenAIIncompleteDetails?
+
+    enum CodingKeys: String, CodingKey {
+        case output
+        case status
+        case incompleteDetails = "incomplete_details"
+    }
+}
+
+private struct OpenAIIncompleteDetails: Decodable {
+    let reason: String?
 }
 
 private struct OpenAIOutputMessage: Decodable {
@@ -419,6 +469,10 @@ private struct OpenAITodoItem: Decodable {
     let dueDate: String?
     let priority: String?
     let confidence: Double?
+}
+
+private struct OpenAIRepliesPayload: Decodable {
+    let replies: [String]
 }
 
 private extension String {

@@ -10,12 +10,6 @@ struct SettingsView: View {
     @State private var showingLogoutAlert = false
     @State private var showingLogin = false
     @ObservedObject private var authViewModel = AuthViewModel.shared
-    @StateObject private var modelDownloadService = ModelDownloadService.shared
-
-    var downloadedModelsCount: String {
-        let count = modelDownloadService.downloadedModels.count
-        return count > 0 ? "\(count) 个已下载" : "未下载"
-    }
 
     var body: some View {
         NavigationStack {
@@ -64,15 +58,12 @@ struct SettingsView: View {
                         }
                     }
 
-                    NavigationLink {
-                        ModelManagementView()
-                    } label: {
-                        HStack {
-                            Label("AI 模型管理", systemImage: "cpu")
-                            Spacer()
-                            Text(downloadedModelsCount)
-                                .foregroundColor(.secondary)
-                        }
+                    // 本地模型只读状态（当前版本未内置本地模型，不提供假下载入口）
+                    HStack {
+                        Label("本地模型", systemImage: "cpu")
+                        Spacer()
+                        Text("未内置")
+                            .foregroundColor(.secondary)
                     }
 
                     NavigationLink {
@@ -108,7 +99,7 @@ struct SettingsView: View {
                 } header: {
                     Text("AI 功能")
                 } footer: {
-                    Text("开启自动提取待办后，收到邮件时会自动分析并提取待办事项。")
+                    Text("开启自动提取待办后，收到邮件时会自动分析并提取待办事项。当前版本未内置本地 AI 模型：配置 OpenAI API Key 后，邮件内容会发送至 OpenAI 用于 AI 功能；未配置时仅使用本地规则引擎。")
                 }
 
                 // 翻译设置部分
@@ -291,12 +282,12 @@ struct AIProviderSettingsView: View {
     @AppStorage("aiProvider") private var aiProvider = "openai"
     @AppStorage("openaiModel") private var openaiModel = "gpt-4.1-mini"
     @State private var openaiApiKey = ""
-    @State private var anthropicApiKey = ""
 
     var body: some View {
         List {
             Section {
-                ForEach(["openai", "anthropic", "local"], id: \.self) { provider in
+                // 注：Anthropic 仅有设置项、无任何调用路径，选中会让全部 AI 功能静默失效，故不提供该选项
+                ForEach(["openai", "local"], id: \.self) { provider in
                     ProviderRow(
                         id: provider,
                         name: providerName(provider),
@@ -326,18 +317,6 @@ struct AIProviderSettingsView: View {
                 }
             }
 
-            if aiProvider == "anthropic" {
-                Section {
-                    SecureField("API Key", text: $anthropicApiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("Anthropic API Key")
-                } footer: {
-                    Text("API Key 会安全存储在 Keychain 中。获取 Key: https://console.anthropic.com/settings/keys")
-                }
-            }
-
             if aiProvider == "local" {
                 Section {
                     HStack {
@@ -357,9 +336,6 @@ struct AIProviderSettingsView: View {
         .onAppear(perform: loadSecureKeys)
         .onChange(of: openaiApiKey) { _, newValue in
             persistSecureValue(newValue, for: .openAIAPIKey)
-        }
-        .onChange(of: anthropicApiKey) { _, newValue in
-            persistSecureValue(newValue, for: .anthropicAPIKey)
         }
     }
 
@@ -384,7 +360,6 @@ struct AIProviderSettingsView: View {
     private func loadSecureKeys() {
         SecureStore.shared.migrateLegacyValues()
         openaiApiKey = SecureStore.shared.string(for: .openAIAPIKey) ?? ""
-        anthropicApiKey = SecureStore.shared.string(for: .anthropicAPIKey) ?? ""
     }
 
     private func persistSecureValue(_ value: String, for key: SecureStoreKey) {
@@ -721,25 +696,21 @@ struct NotificationSettingsView: View {
 // MARK: - 隐私设置
 
 struct PrivacySettingsView: View {
-    @AppStorage("localProcessingOnly") private var localProcessingOnly = true
-    @AppStorage("analyticsEnabled") private var analyticsEnabled = false
-
     var body: some View {
         List {
+            // 数据处理说明（真实行为说明，不提供无实际作用的开关）
             Section {
-                Toggle("本地处理优先", isOn: $localProcessingOnly)
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("数据处理说明", systemImage: "lock.shield")
+                        .font(.headline)
+
+                    Text("邮件数据默认仅保存在本机。配置 OpenAI API Key 并使用 AI 功能时，相关邮件内容会发送至 OpenAI 用于生成结果；未配置 Key 时仅使用本地规则引擎处理。本应用不收集使用统计数据。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 4)
             } header: {
                 Text("数据处理")
-            } footer: {
-                Text("开启后，邮件内容将在设备端处理，不会上传到服务器。")
-            }
-
-            Section {
-                Toggle("发送使用统计", isOn: $analyticsEnabled)
-            } header: {
-                Text("分析")
-            } footer: {
-                Text("帮助我们改进 MailAI 的功能体验。")
             }
 
             Section {
@@ -766,7 +737,9 @@ struct PrivacySettingsView: View {
 // MARK: - 数据管理
 
 struct DataManagementView: View {
-    @State private var cacheSize = "23.5 MB"
+    @State private var cacheSize: Int64 = 0
+    @State private var appDataSize: Int64 = 0
+    @State private var isCalculating = true
     @State private var showingClearAlert = false
 
     var body: some View {
@@ -775,37 +748,113 @@ struct DataManagementView: View {
                 HStack {
                     Text("缓存大小")
                     Spacer()
-                    Text(cacheSize)
-                        .foregroundColor(.secondary)
+                    if isCalculating {
+                        ProgressView()
+                    } else {
+                        Text(Self.formatted(cacheSize))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                HStack {
+                    Text("应用数据")
+                    Spacer()
+                    if isCalculating {
+                        ProgressView()
+                    } else {
+                        Text(Self.formatted(appDataSize))
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Button(role: .destructive, action: { showingClearAlert = true }) {
                     Text("清除缓存")
                 }
+                .disabled(isCalculating)
             } header: {
                 Text("存储")
-            }
-
-            Section {
-                Button(role: .destructive) {
-                    // 导出并删除所有数据
-                } label: {
-                    Text("导出并删除所有数据")
-                }
-            } header: {
-                Text("数据删除")
+            } footer: {
+                Text("缓存为图片、网络请求等临时数据，可安全清除；应用数据包含邮件、翻译等本地存储，不会被清除。")
             }
         }
         .navigationTitle("数据管理")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await refreshSizes()
+        }
         .alert("清除缓存", isPresented: $showingClearAlert) {
             Button("取消", role: .cancel) { }
             Button("清除", role: .destructive) {
-                cacheSize = "0 MB"
+                Task {
+                    await clearCache()
+                }
             }
         } message: {
             Text("确定要清除所有缓存数据吗？这不会影响您的邮件和设置。")
         }
+    }
+
+    /// 实际统计 Caches 目录与 Application Support 目录的大小
+    @MainActor
+    private func refreshSizes() async {
+        isCalculating = true
+
+        let sizes = await Task.detached(priority: .utility) { () -> (cache: Int64, appData: Int64) in
+            let fileManager = FileManager.default
+            let cacheTotal = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)
+                .reduce(Int64(0)) { $0 + Self.directorySize(at: $1) }
+            let appDataTotal = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .reduce(Int64(0)) { $0 + Self.directorySize(at: $1) }
+            return (cacheTotal, appDataTotal)
+        }.value
+
+        cacheSize = sizes.cache
+        appDataSize = sizes.appData
+        isCalculating = false
+    }
+
+    /// 真正删除 Caches 目录内容并刷新显示
+    @MainActor
+    private func clearCache() async {
+        await Task.detached(priority: .utility) {
+            let fileManager = FileManager.default
+            for cachesURL in fileManager.urls(for: .cachesDirectory, in: .userDomainMask) {
+                let contents = (try? fileManager.contentsOfDirectory(
+                    at: cachesURL,
+                    includingPropertiesForKeys: nil
+                )) ?? []
+                for item in contents {
+                    try? fileManager.removeItem(at: item)
+                }
+            }
+        }.value
+
+        URLCache.shared.removeAllCachedResponses()
+        await refreshSizes()
+    }
+
+    /// 递归统计目录大小
+    nonisolated private static func directorySize(at url: URL) -> Int64 {
+        let fileManager = FileManager.default
+        guard let enumerator = fileManager.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey],
+            options: [],
+            errorHandler: nil
+        ) else {
+            return 0
+        }
+
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            let values = try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+            total += Int64(values?.totalFileAllocatedSize ?? values?.fileSize ?? 0)
+        }
+        return total
+    }
+
+    nonisolated private static func formatted(_ size: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 }
 

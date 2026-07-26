@@ -90,25 +90,34 @@ extension WidgetDataManager {
 struct WidgetRefreshModifier: ViewModifier {
     let emails: [Email]
     let pendingTodos: Int
+    @Environment(\.scenePhase) private var scenePhase
 
     func body(content: Content) -> some View {
         content
             .onAppear {
-                Task { @MainActor in
-                    let manager = WidgetDataManager.shared
-                    manager.updateWidgetEmails(emails)
-                    manager.updateUnreadCount(emails.filter { !$0.isRead }.count)
-                    manager.updatePendingTodos(pendingTodos)
-                    manager.refreshAllWidgets()
-                }
+                syncToWidget(reloadTimelines: true)
             }
             .onChange(of: emails.count) { _, _ in
-                Task { @MainActor in
-                    let manager = WidgetDataManager.shared
-                    manager.updateWidgetEmails(emails)
-                    manager.updateUnreadCount(emails.filter { !$0.isRead }.count)
+                syncToWidget(reloadTimelines: false)
+            }
+            // 仅靠邮件数量变化会漏掉已读状态/待办完成的变化，退后台时全量刷新一次
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background {
+                    syncToWidget(reloadTimelines: true)
                 }
             }
+    }
+
+    private func syncToWidget(reloadTimelines: Bool) {
+        Task { @MainActor in
+            let manager = WidgetDataManager.shared
+            manager.updateWidgetEmails(emails)
+            manager.updateUnreadCount(emails.filter { !$0.isRead }.count)
+            manager.updatePendingTodos(pendingTodos)
+            if reloadTimelines {
+                manager.refreshAllWidgets()
+            }
+        }
     }
 }
 

@@ -331,14 +331,16 @@ struct SemanticSearchView: View {
         saveSearch(searchText)
 
         Task {
-            // 先索引所有邮件
+            // 补齐尚未索引的新邮件（indexEmails 内部按 id 去重，已索引的不会重复计算）
             await vectorStore.indexEmails(emails)
 
             // 执行语义搜索
             let results = await vectorStore.search(query: searchText, limit: 20)
 
             await MainActor.run {
-                searchResults = results
+                // 过滤掉本地已不存在的索引残留（例如主键格式迁移前的旧 id）
+                let validIds = Set(emails.map { $0.id })
+                searchResults = results.filter { validIds.contains($0.emailId) }
                 isSearching = false
             }
         }

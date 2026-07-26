@@ -1,5 +1,7 @@
 import Foundation
 
+// 纯开发调试工具：只在调试构建中编译，避免发布版携带可触发真实发信的入口
+#if DEBUG
 @MainActor
 enum SMTPDebugSmokeRunner {
     static func runIfRequested() async {
@@ -101,3 +103,4 @@ private extension String {
         return trimmed.isEmpty ? nil : trimmed
     }
 }
+#endif

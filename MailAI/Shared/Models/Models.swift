@@ -452,8 +452,18 @@ enum RuleCondition: Codable, Identifiable {
     case subjectContainsAny([String])
     case bodyContainsAny([String])
 
-    var id: UUID {
-        UUID()
+    // Identifiable 的 id 必须稳定：每次访问都生成新 UUID 会让
+    // ForEach 认为所有条件都被替换，列表渲染/编辑行为异常。
+    // 用具体 case 名（而非展示用 typeName，它对 *Contains 与 *ContainsAny 相同）避免碰撞
+    var id: String {
+        switch self {
+        case .senderContains: return "senderContains|\(value)"
+        case .subjectContains: return "subjectContains|\(value)"
+        case .bodyContains: return "bodyContains|\(value)"
+        case .senderDomain: return "senderDomain|\(value)"
+        case .subjectContainsAny: return "subjectContainsAny|\(value)"
+        case .bodyContainsAny: return "bodyContainsAny|\(value)"
+        }
     }
 
     /// 评估条件是否匹配邮件
@@ -577,13 +587,15 @@ struct EmailProviderConfig: Codable {
 
     /// 预定义配置
     static let configs: [EmailProvider: EmailProviderConfig] = [
+        // 587 端口需要 STARTTLS 升级，Network.framework 不支持；
+        // 统一用 465 隐式 TLS（QQ/Yahoo 官方均支持），否则 SMTP 永远连不上
         .qq: EmailProviderConfig(
             name: "QQ 邮箱",
             imapServer: "imap.qq.com",
             imapPort: 993,
             smtpServer: "smtp.qq.com",
-            smtpPort: 587,
-            useSSL: false,  // QQ 邮箱 587 端口使用 STARTTLS
+            smtpPort: 465,
+            useSSL: true,
             authType: .password
         ),
         .email163: EmailProviderConfig(
@@ -618,7 +630,7 @@ struct EmailProviderConfig: Codable {
             imapServer: "imap.mail.yahoo.com",
             imapPort: 993,
             smtpServer: "smtp.mail.yahoo.com",
-            smtpPort: 587,
+            smtpPort: 465,
             useSSL: true,
             authType: .password
         )

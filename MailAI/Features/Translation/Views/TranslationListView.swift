@@ -39,12 +39,14 @@ struct TranslationListView: View {
         for index in offsets {
             modelContext.delete(translations[index])
         }
+        try? modelContext.save()
     }
 }
 
 // MARK: - 翻译行视图
 
 struct TranslationRowView: View {
+    @Environment(\.modelContext) private var modelContext
     let translation: TranslationCache
 
     var body: some View {
@@ -105,7 +107,8 @@ struct TranslationRowView: View {
         .padding(.vertical, 8)
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                // 删除
+                modelContext.delete(translation)
+                try? modelContext.save()
             } label: {
                 Label("删除", systemImage: "trash")
             }

@@ -1,10 +1,25 @@
 import SwiftUI
 import SwiftData
+import EventKit
+import UserNotifications
 
 // MARK: - 智能邮件处理设置视图
 
 struct SmartMailSettingsView: View {
-    @StateObject private var processor = SmartMailProcessor()
+    // 各开关通过 @AppStorage 持久化，避免每次进入页面重置
+    @AppStorage("smartMailEnableClassification") private var enableSmartClassification = true
+    @AppStorage("smartMailAutoExtractTodos") private var autoExtractTodos = true
+    @AppStorage("smartMailAutoAddToCalendar") private var autoAddToCalendar = true
+    @AppStorage("smartMailSendNotifications") private var sendNotifications = true
+    @AppStorage("smartMailReminderMinutesBefore") private var reminderMinutesBefore = 60
+    @AppStorage("smartMailClassifyAdvertisements") private var classifyAdvertisements = true
+    @AppStorage("smartMailClassifyWork") private var classifyWork = true
+    @AppStorage("smartMailClassifyPersonal") private var classifyPersonal = true
+
+    // 真实系统权限状态（nil 表示尚未查询完成）
+    @State private var calendarGranted: Bool?
+    @State private var notificationGranted: Bool?
+
     @State private var showingPermissionAlert = false
     @State private var permissionMessage = ""
 
@@ -12,47 +27,44 @@ struct SmartMailSettingsView: View {
         NavigationStack {
             List {
                 // 功能开关
-                Section("功能开关") {
-                    Toggle("启用智能分类", isOn: $processor.settings.enableSmartClassification)
-                    Toggle("自动提取待办事项", isOn: $processor.settings.autoExtractTodos)
-                    Toggle("自动添加到日历", isOn: $processor.settings.autoAddToCalendar)
-                    Toggle("发送通知提醒", isOn: $processor.settings.sendNotifications)
+                Section {
+                    Toggle("启用智能分类", isOn: $enableSmartClassification)
+                    Toggle("自动提取待办事项", isOn: $autoExtractTodos)
+                    Toggle("自动添加到日历", isOn: $autoAddToCalendar)
+                    Toggle("发送通知提醒", isOn: $sendNotifications)
+                } header: {
+                    Text("功能开关")
+                } footer: {
+                    Text("当前版本不会在后台自动处理邮件，需在邮件详情页手动触发 AI 处理；以上开关为处理时的偏好设置。")
                 }
 
                 // 分类选项
                 Section("分类设置") {
-                    Toggle("识别广告邮件", isOn: $processor.settings.classifyAdvertisements)
-                    Toggle("分类工作邮件", isOn: $processor.settings.classifyWork)
-                    Toggle("分类生活邮件", isOn: $processor.settings.classifyPersonal)
+                    Toggle("识别广告邮件", isOn: $classifyAdvertisements)
+                    Toggle("分类工作邮件", isOn: $classifyWork)
+                    Toggle("分类生活邮件", isOn: $classifyPersonal)
                 }
 
                 // 提醒设置
                 Section("提醒设置") {
-                    Stepper("提前 \(processor.settings.reminderMinutesBefore) 分钟提醒",
-                            value: $processor.settings.reminderMinutesBefore,
+                    Stepper("提前 \(reminderMinutesBefore) 分钟提醒",
+                            value: $reminderMinutesBefore,
                             in: 5...120,
                             step: 5)
-
-                    HStack {
-                        Text("提醒时间")
-                        Spacer()
-                        Text("\(processor.settings.reminderMinutesBefore) 分钟前")
-                            .foregroundColor(.secondary)
-                    }
                 }
 
-                // 权限状态
+                // 权限状态（查询真实系统授权状态）
                 Section("权限状态") {
                     PermissionStatusRow(
                         title: "日历权限",
                         icon: "calendar",
-                        isGranted: processor.settings.autoAddToCalendar
+                        isGranted: calendarGranted
                     )
 
                     PermissionStatusRow(
                         title: "通知权限",
                         icon: "bell",
-                        isGranted: processor.settings.sendNotifications
+                        isGranted: notificationGranted
                     )
                 }
 
@@ -69,7 +81,7 @@ struct SmartMailSettingsView: View {
                         Text("智能邮件处理功能")
                             .font(.headline)
 
-                        Text("启用后，MailAI 将自动：")
+                        Text("在邮件详情页触发处理后，MailAI 将：")
                             .font(.caption)
                             .foregroundColor(.secondary)
 
@@ -87,10 +99,8 @@ struct SmartMailSettingsView: View {
             }
             .navigationTitle("智能处理设置")
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear {
-                Task {
-                    await checkPermissions()
-                }
+            .task {
+                await refreshPermissionStatus()
             }
             .alert("权限提示", isPresented: $showingPermissionAlert) {
                 Button("确定") { }
@@ -100,45 +110,82 @@ struct SmartMailSettingsView: View {
         }
     }
 
-    private func requestPermissions() {
-        Task {
-            do {
-                try await processor.requestAllPermissions()
-                permissionMessage = "权限请求已提交，请在弹出的系统对话框中授权"
-                showingPermissionAlert = true
-            } catch {
-                permissionMessage = "权限请求失败: \(error.localizedDescription)"
-                showingPermissionAlert = true
-            }
+    /// 查询真实的系统权限状态
+    @MainActor
+    private func refreshPermissionStatus() async {
+        // 日历权限
+        let calendarStatus = EKEventStore.authorizationStatus(for: .event)
+        switch calendarStatus {
+        case .fullAccess, .writeOnly:
+            calendarGranted = true
+        default:
+            calendarGranted = false
+        }
+
+        // 通知权限
+        let notificationSettings = await UNUserNotificationCenter.current().notificationSettings()
+        switch notificationSettings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            notificationGranted = true
+        default:
+            notificationGranted = false
         }
     }
 
-    private func checkPermissions() async {
-        _ = await processor.checkPermissionsStatus()
+    private func requestPermissions() {
+        Task {
+            var failures: [String] = []
+
+            // 通知权限
+            do {
+                _ = try await UNUserNotificationCenter.current()
+                    .requestAuthorization(options: [.alert, .badge, .sound])
+            } catch {
+                failures.append("通知权限请求失败: \(error.localizedDescription)")
+            }
+
+            // 日历权限
+            do {
+                _ = try await EKEventStore().requestFullAccessToEvents()
+            } catch {
+                failures.append("日历权限请求失败: \(error.localizedDescription)")
+            }
+
+            await refreshPermissionStatus()
+
+            permissionMessage = failures.isEmpty
+                ? "权限请求已完成，可在上方查看授权结果。如被拒绝，请前往系统设置开启。"
+                : failures.joined(separator: "\n")
+            showingPermissionAlert = true
+        }
     }
 }
 
 struct PermissionStatusRow: View {
     let title: String
     let icon: String
-    let isGranted: Bool
+    /// nil 表示状态查询中
+    let isGranted: Bool?
 
     var body: some View {
         HStack {
             Image(systemName: icon)
-                .foregroundColor(isGranted ? .green : .orange)
+                .foregroundColor(isGranted == true ? .green : .orange)
                 .frame(width: 24)
 
             Text(title)
 
             Spacer()
 
-            if isGranted {
+            switch isGranted {
+            case .some(true):
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundColor(.green)
-            } else {
+            case .some(false):
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundColor(.orange)
+            case .none:
+                ProgressView()
             }
         }
     }

@@ -1,6 +1,20 @@
 import Foundation
 import NaturalLanguage
 
+// MARK: - 嵌入错误
+
+enum EmbeddingError: LocalizedError {
+    /// 本地嵌入能力不可用（CoreML 模型未加载，且系统词向量不可用或无法覆盖该文本）
+    case notAvailable
+
+    var errorDescription: String? {
+        switch self {
+        case .notAvailable:
+            return "本地嵌入不可用：未加载 CoreML 模型，且当前系统缺少可用的 NLEmbedding 词向量。"
+        }
+    }
+}
+
 // MARK: - 文本嵌入服务
 
 @MainActor
@@ -36,8 +50,8 @@ class EmbeddingService: ObservableObject {
             // 使用 Core ML 模型
             embedding = try await modelManager.generateEmbedding(text)
         } else {
-            // 使用本地嵌入生成
-            embedding = generateLocalEmbedding(text)
+            // 使用系统词向量生成本地嵌入（不可用时抛出错误，绝不返回假向量）
+            embedding = try generateLocalEmbedding(text)
         }
 
         // 缓存结果
@@ -63,64 +77,52 @@ class EmbeddingService: ObservableObject {
 
     // MARK: - 本地嵌入生成
 
-    /// 使用自然语言框架生成嵌入
-    private func generateLocalEmbedding(_ text: String) -> [Float] {
-        // 使用 NLTagger 进行词性标注和实体识别来增强嵌入
-        let tagger = NLTagger(tagSchemes: [.lexicalClass, .nameType, .lemma])
-        tagger.string = text
+    /// 使用 NaturalLanguage 框架的系统词向量生成句向量（词向量取平均）
+    private func generateLocalEmbedding(_ text: String) throws -> [Float] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw EmbeddingError.notAvailable
+        }
 
-        // 收集特征
-        var wordCounts: [String: Int] = [:]
-        var entityCount = 0
-        var nounCount = 0
-        var verbCount = 0
+        // 按检测语言选择词向量：中文使用简体中文词向量，其余使用英文
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(trimmed)
 
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass) { tag, range in
-            let word = String(text[range]).lowercased()
+        let embeddingLanguage: NLLanguage
+        if let dominant = recognizer.dominantLanguage, dominant.rawValue.hasPrefix("zh") {
+            embeddingLanguage = .simplifiedChinese
+        } else {
+            embeddingLanguage = .english
+        }
 
-            if word.count > 2 {
-                wordCounts[word, default: 0] += 1
+        guard let wordEmbedding = NLEmbedding.wordEmbedding(for: embeddingLanguage) else {
+            throw EmbeddingError.notAvailable
+        }
 
-                if let tag = tag {
-                    switch tag {
-                    case .noun: nounCount += 1
-                    case .verb: verbCount += 1
-                    default: break
-                    }
+        // 分词并对可取到的词向量求平均
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = trimmed
+
+        var sum = [Double](repeating: 0, count: wordEmbedding.dimension)
+        var matchedWordCount = 0
+
+        tokenizer.enumerateTokens(in: trimmed.startIndex..<trimmed.endIndex) { range, _ in
+            let word = String(trimmed[range]).lowercased()
+            if let vector = wordEmbedding.vector(for: word) {
+                for index in 0..<min(sum.count, vector.count) {
+                    sum[index] += vector[index]
                 }
-            }
-
-            return true
-        }
-
-        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType) { tag, _ in
-            if tag != nil {
-                entityCount += 1
+                matchedWordCount += 1
             }
             return true
         }
 
-        // 生成 384 维嵌入向量
-        let dimension = 384
-        var embedding = [Float](repeating: 0, count: dimension)
-
-        // 基于词频填充
-        let words = Array(wordCounts.keys.sorted())
-        for (index, word) in words.prefix(dimension).enumerated() {
-            let hash = abs(word.hashValue)
-            let count = wordCounts[word] ?? 1
-            embedding[index] = Float(hash % 1000) / 1000.0 * Float(count)
+        // 一个词向量都取不到时说明无法生成有意义的嵌入，明确报错而非返回假向量
+        guard matchedWordCount > 0 else {
+            throw EmbeddingError.notAvailable
         }
 
-        // 添加词性特征
-        let posIndex = dimension - 3
-        if posIndex >= 0 {
-            embedding[posIndex] = Float(nounCount) / Float(max(1, text.components(separatedBy: .whitespaces).count))
-            embedding[posIndex + 1] = Float(verbCount) / Float(max(1, text.components(separatedBy: .whitespaces).count))
-            embedding[posIndex + 2] = Float(entityCount) / 10.0
-        }
-
-        // 归一化
+        var embedding = sum.map { Float($0 / Double(matchedWordCount)) }
         normalize(&embedding)
 
         return embedding

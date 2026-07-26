@@ -20,6 +20,7 @@ struct ComposeView: View {
     enum ComposeField {
         case recipient
         case cc
+        case bcc
         case subject
         case emailContent
     }
@@ -68,14 +69,31 @@ struct ComposeView: View {
                     .background(Color(.secondarySystemBackground))
 
                     Divider()
+
+                    HStack {
+                        Text("密送")
+                            .foregroundColor(.secondary)
+                            .frame(width: 60, alignment: .leading)
+
+                        TextField("输入密送地址", text: $bcc)
+                            .textContentType(.emailAddress)
+                            .keyboardType(.emailAddress)
+                            .autocapitalization(.none)
+                            .focused($focusedField, equals: .bcc)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground))
+
+                    Divider()
                 }
 
-                // 添加 CC 按钮
+                // 添加 CC/BCC 按钮
                 Button(action: { showCC.toggle() }) {
                     HStack {
                         Image(systemName: showCC ? "chevron.down" : "plus")
                             .font(.caption)
-                        Text(showCC ? "隐藏抄送" : "添加抄送")
+                        Text(showCC ? "隐藏抄送/密送" : "添加抄送/密送")
                             .font(.caption)
                     }
                     .foregroundColor(.accentColor)
@@ -136,10 +154,6 @@ struct ComposeView: View {
                     .disabled(recipient.isEmpty || !isValidEmail || isSending)
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                // 附件和格式工具栏
-                ComposeToolbar(emailBody: $emailBody)
-            }
             .overlay {
                 if isSending {
                     ZStack {
@@ -162,10 +176,8 @@ struct ComposeView: View {
             } message: {
                 Text(errorMessage)
             }
-            .onAppear {
-                // 检查认证状态
-                authViewModel.checkAuthStatus()
-            }
+            // 不在 onAppear 调 checkAuthStatus：它会强制重连并可能把登录态打成未登录，
+            // 发送时 EmailService.sendEmail 内部已有重连逻辑
         }
     }
 
@@ -192,7 +204,8 @@ struct ComposeView: View {
                     to: recipient,
                     subject: subject.isEmpty ? "(无主题)" : subject,
                     body: emailBody,
-                    cc: cc.isEmpty ? nil : cc
+                    cc: cc.isEmpty ? nil : cc,
+                    bcc: bcc.isEmpty ? nil : bcc
                 )
 
                 await MainActor.run {
@@ -204,89 +217,6 @@ struct ComposeView: View {
                     isSending = false
                     errorMessage = error.localizedDescription
                     showError = true
-                }
-            }
-        }
-    }
-}
-
-// MARK: - 编写工具栏
-
-struct ComposeToolbar: View {
-    @Binding var emailBody: String
-    @State private var showingAttachment = false
-
-    var body: some View {
-        HStack(spacing: 20) {
-            Button(action: { showingAttachment = true }) {
-                Image(systemName: "paperclip")
-                    .font(.title3)
-            }
-
-            Button(action: {}) {
-                Image(systemName: "photo")
-                    .font(.title3)
-            }
-
-            Button(action: {}) {
-                Image(systemName: "camera")
-                    .font(.title3)
-            }
-
-            Spacer()
-
-            Button(action: {}) {
-                Image(systemName: "textformat")
-                    .font(.title3)
-            }
-
-            Menu {
-                Button(action: {}) {
-                    Label("大标题", systemImage: "textformat.size.larger")
-                }
-                Button(action: {}) {
-                    Label("正文", systemImage: "textformat")
-                }
-            } label: {
-                Image(systemName: "textformat.size")
-                    .font(.title3)
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .background(Color(.secondarySystemBackground))
-        .sheet(isPresented: $showingAttachment) {
-            AttachmentPickerView()
-        }
-    }
-}
-
-// MARK: - 附件选择器
-
-struct AttachmentPickerView: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Label("从文件选择", systemImage: "folder")
-                    Label("从照片库选择", systemImage: "photo")
-                    Label("拍摄照片或视频", systemImage: "camera")
-                }
-
-                Section {
-                    Label("扫描文档", systemImage: "doc.text.viewfinder")
-                    Label("录音", systemImage: "waveform")
-                }
-            }
-            .navigationTitle("添加附件")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        dismiss()
-                    }
                 }
             }
         }
@@ -318,6 +248,7 @@ struct ComposeReplyView: View {
     enum ComposeField {
         case recipient
         case cc
+        case bcc
         case subject
         case emailContent
     }
@@ -339,6 +270,60 @@ struct ComposeReplyView: View {
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 12)
+                .background(Color(.secondarySystemBackground))
+
+                Divider()
+
+                // CC/BCC 行
+                if showCC {
+                    HStack {
+                        Text("抄送")
+                            .foregroundColor(.secondary)
+                            .frame(width: 60, alignment: .leading)
+
+                        TextField("输入抄送地址", text: $cc)
+                            .textContentType(.emailAddress)
+                            .keyboardType(.emailAddress)
+                            .autocapitalization(.none)
+                            .focused($focusedField, equals: .cc)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground))
+
+                    Divider()
+
+                    HStack {
+                        Text("密送")
+                            .foregroundColor(.secondary)
+                            .frame(width: 60, alignment: .leading)
+
+                        TextField("输入密送地址", text: $bcc)
+                            .textContentType(.emailAddress)
+                            .keyboardType(.emailAddress)
+                            .autocapitalization(.none)
+                            .focused($focusedField, equals: .bcc)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground))
+
+                    Divider()
+                }
+
+                // 添加 CC/BCC 按钮
+                Button(action: { showCC.toggle() }) {
+                    HStack {
+                        Image(systemName: showCC ? "chevron.down" : "plus")
+                            .font(.caption)
+                        Text(showCC ? "隐藏抄送/密送" : "添加抄送/密送")
+                            .font(.caption)
+                    }
+                    .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(.secondarySystemBackground))
 
                 Divider()
@@ -392,10 +377,6 @@ struct ComposeReplyView: View {
                     .disabled(recipient.isEmpty || !isValidEmail || isSending)
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                // 格式工具栏
-                ComposeToolbar(emailBody: $emailBody)
-            }
             .overlay {
                 if isSending {
                     ZStack {
@@ -419,8 +400,9 @@ struct ComposeReplyView: View {
                 Text(errorMessage)
             }
             .onAppear {
+                // 不调 checkAuthStatus：它会强制重连并可能把登录态打成未登录，
+                // 发送时 EmailService.sendEmail 内部已有重连逻辑
                 prepareContent()
-                authViewModel.checkAuthStatus()
             }
         }
     }
@@ -436,15 +418,15 @@ struct ComposeReplyView: View {
             // 回复：收件人为原发件人
             recipient = email.senderEmail
             subject = email.subject.hasPrefix("Re: ") ? email.subject : "Re: \(email.subject)"
-            // 添加原始内容引用
-            emailBody = "\n\n---------- 原始邮件 ----------\n\(email.senderName) 于 \(email.date.formatted()) 写道：\n\(email.snippet)"
+            // 添加原始内容引用（引用完整正文，而不是被截断的 snippet）
+            emailBody = "\n\n---------- 原始邮件 ----------\n\(email.senderName) 于 \(email.date.formatted()) 写道：\n\(email.body)"
 
         case .forward:
             // 转发：收件人需要手动填写
             recipient = ""
             subject = email.subject.hasPrefix("Fwd: ") ? email.subject : "Fwd: \(email.subject)"
-            // 添加原始内容
-            emailBody = "\n\n---------- 转发邮件 ----------\n发件人: \(email.senderName) <\(email.senderEmail)>\n主题: \(email.subject)\n日期: \(email.date.formatted())\n\n\(email.snippet)"
+            // 添加原始内容（转发完整正文，而不是被截断的 snippet）
+            emailBody = "\n\n---------- 转发邮件 ----------\n发件人: \(email.senderName) <\(email.senderEmail)>\n主题: \(email.subject)\n日期: \(email.date.formatted())\n\n\(email.body)"
         }
     }
 
@@ -469,7 +451,9 @@ struct ComposeReplyView: View {
                 try await emailService.sendEmail(
                     to: recipient,
                     subject: subject.isEmpty ? "(无主题)" : subject,
-                    body: emailBody
+                    body: emailBody,
+                    cc: cc.isEmpty ? nil : cc,
+                    bcc: bcc.isEmpty ? nil : bcc
                 )
 
                 await MainActor.run {

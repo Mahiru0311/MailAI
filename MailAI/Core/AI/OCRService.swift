@@ -80,48 +80,41 @@ class OCRService: ObservableObject {
 
     // MARK: - OCR 实现
 
-    private func performOCR(on cgImage: CGImage) async throws -> String {
+    /// Vision 文字识别为 CPU 密集型操作，放到后台队列执行，避免阻塞主线程导致 UI 冻结
+    private nonisolated func performOCR(on cgImage: CGImage) async throws -> String {
         return try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                if let error = error {
+            DispatchQueue.global(qos: .userInitiated).async {
+                // 配置识别请求
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.usesLanguageCorrection = true
+
+                // 支持的语言
+                request.recognitionLanguages = [
+                    "zh-Hans",
+                    "zh-Hant",
+                    "en-US",
+                    "ja-JP",
+                    "ko-KR",
+                    "fr-FR",
+                    "de-DE"
+                ]
+
+                // 同步执行请求（当前已在后台线程），完成后直接读取结果
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+
+                do {
+                    try handler.perform([request])
+
+                    let observations = request.results ?? []
+                    let recognizedText = observations.compactMap { observation in
+                        observation.topCandidates(1).first?.string
+                    }.joined(separator: "\n")
+
+                    continuation.resume(returning: recognizedText)
+                } catch {
                     continuation.resume(throwing: error)
-                    return
                 }
-
-                guard let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(returning: "")
-                    return
-                }
-
-                let recognizedText = observations.compactMap { observation in
-                    observation.topCandidates(1).first?.string
-                }.joined(separator: "\n")
-
-                continuation.resume(returning: recognizedText)
-            }
-
-            // 配置识别请求
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-
-            // 支持的语言
-            request.recognitionLanguages = [
-                "zh-Hans",
-                "zh-Hant",
-                "en-US",
-                "ja-JP",
-                "ko-KR",
-                "fr-FR",
-                "de-DE"
-            ]
-
-            // 执行请求
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(throwing: error)
             }
         }
     }
@@ -141,41 +134,35 @@ class OCRService: ObservableObject {
             throw OCRError.invalidImageData
         }
 
+        // 条码识别同样放到后台队列执行，避免阻塞主线程
         return try await withCheckedThrowingContinuation { continuation in
-            let request = VNDetectBarcodesRequest { request, error in
-                if let error = error {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let request = VNDetectBarcodesRequest()
+
+                // 设置支持的条码格式
+                request.symbologies = [
+                    .qr,
+                    .ean13,
+                    .ean8,
+                    .upce,
+                    .code39,
+                    .code128,
+                    .pdf417,
+                    .aztec,
+                    .dataMatrix
+                ]
+
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+
+                do {
+                    try handler.perform([request])
+
+                    let observations = request.results ?? []
+                    let codes = observations.compactMap { $0.payloadStringValue }
+                    continuation.resume(returning: codes)
+                } catch {
                     continuation.resume(throwing: error)
-                    return
                 }
-
-                guard let observations = request.results as? [VNBarcodeObservation] else {
-                    continuation.resume(returning: [])
-                    return
-                }
-
-                let codes = observations.compactMap { $0.payloadStringValue }
-                continuation.resume(returning: codes)
-            }
-
-            // 设置支持的条码格式
-            request.symbologies = [
-                .qr,
-                .ean13,
-                .ean8,
-                .upce,
-                .code39,
-                .code128,
-                .pdf417,
-                .aztec,
-                .dataMatrix
-            ]
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(throwing: error)
             }
         }
     }
@@ -195,41 +182,34 @@ class OCRService: ObservableObject {
             throw OCRError.invalidImageData
         }
 
+        // 文字区域检测同样放到后台队列执行，避免阻塞主线程
         return try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                if let error = error {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+
+                do {
+                    try handler.perform([request])
+
+                    let observations = request.results ?? []
+                    let regions = observations.map { observation in
+                        let boundingBox = observation.boundingBox
+                        let text = observation.topCandidates(1).first?.string ?? ""
+                        let confidence = observation.confidence
+
+                        return TextRegion(
+                            text: text,
+                            boundingBox: boundingBox,
+                            confidence: confidence
+                        )
+                    }
+
+                    continuation.resume(returning: regions)
+                } catch {
                     continuation.resume(throwing: error)
-                    return
                 }
-
-                guard let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(returning: [])
-                    return
-                }
-
-                let regions = observations.map { observation in
-                    let boundingBox = observation.boundingBox
-                    let text = observation.topCandidates(1).first?.string ?? ""
-                    let confidence = observation.confidence
-
-                    return TextRegion(
-                        text: text,
-                        boundingBox: boundingBox,
-                        confidence: confidence
-                    )
-                }
-
-                continuation.resume(returning: regions)
-            }
-
-            request.recognitionLevel = .accurate
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(throwing: error)
             }
         }
     }

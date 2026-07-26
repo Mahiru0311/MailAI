@@ -35,10 +35,10 @@
 
 ## 💡 项目亮点
 
-- **多 LLM 可插拔架构** —— OpenAI / Anthropic / 本地规则引擎通过统一 `Provider` 抽象接入，一处切换，全功能复用。
-- **自研 IMAP/SMTP 客户端** —— 直接基于 `Network.framework` 实现 TLS/STARTTLS 协议栈，无第三方邮件库依赖；用线程安全的续体守卫处理并发回调。
-- **隐私优先的端侧 AI** —— 智能分类、语义检索、附件 OCR 默认在设备本地完成，邮件数据不出设备；仅在用户主动选择云端 Provider 时才上传必要文本。
-- **零编译警告 + 单元测试覆盖** —— 通过 Swift 6 并发检查，核心模型与解析逻辑均有测试保障。
+- **自研 IMAP/SMTP 客户端** —— 直接基于 `Network.framework` 实现隐式 TLS 协议栈（465/993 端口），无第三方邮件库依赖；字节级响应解析支持 IMAP literal 与 GB18030/GBK 等中文编码，命令严格串行化。
+- **LLM 可插拔** —— OpenAI（`/v1/responses`）与本地规则引擎双通道：配置 API Key 走大模型，未配置时摘要/待办走本地算法，翻译等强 AI 功能明确提示需要 Key，不做假降级。
+- **隐私优先** —— 智能分类、本地检索、附件 OCR 在设备本地完成；仅在用户主动配置 OpenAI Key 后，摘要/翻译等功能才会把邮件文本发送至 OpenAI。
+- **单元测试直测生产代码** —— IMAP 解析、RFC 2047 主题解码、Quoted-Printable/GB 系编码、modified UTF-7 文件夹名等核心逻辑均有针对生产实现的测试。
 
 ## ✨ 功能特性
 
@@ -47,9 +47,9 @@
 | 📥 **邮件收发** | 原生 IMAP/SMTP 实现（基于 `Network.framework`），支持 QQ、163、iCloud、Outlook、Yahoo 等邮箱，授权码登录 |
 | ✅ **智能待办提取** | LLM + 规则引擎扫描邮件正文，提取 action items，一键写入系统日历提醒（EventKit） |
 | 📝 **邮件摘要** | 调用大模型生成中文摘要与关键要点，长邮件自动分段 |
-| 🌐 **多语言翻译** | 自动检测语言，一键翻译为中文/英文，结果本地缓存，离线可查 |
+| 🌐 **多语言翻译** | 自动检测语言（NaturalLanguage），配置 OpenAI Key 后一键翻译，结果本地缓存 |
 | ⏳ **时间胶囊** | 自动归纳过去 7 / 30 天邮件，生成摘要卡片与关键事件时间线 |
-| 🔎 **语义搜索** | 本地向量库 + 嵌入检索，按语义而非关键词查找邮件 |
+| 🔎 **智能搜索** | 本地打分检索（词项 + 中文 bigram 加权），支持中文；配置模型后可用嵌入检索 |
 | 🏷️ **智能分类** | 可自定义分类规则（发件人 / 主题 / 正文 / 域名等条件组合） |
 | 🖼️ **附件 OCR** | 基于 Vision 框架识别图片附件中的文字 |
 | 🧩 **桌面小组件** | WidgetKit 小组件展示未读概览 |
@@ -61,9 +61,8 @@ AI 能力通过统一的 Provider 抽象接入，可在「设置」中切换：
 
 | Provider | 用途 | 配置项 |
 |----------|------|--------|
-| **OpenAI** | 摘要 / 待办 / 翻译 | API Key + 模型名（默认 `gpt-4.1-mini`），调用 `/v1/responses` 接口 |
-| **Anthropic** | 摘要 / 待办 / 翻译 | API Key |
-| **本地 (local)** | 离线规则引擎 + 端侧处理，无需密钥 | 无 |
+| **OpenAI** | 摘要 / 待办 / 翻译 / 智能回复 | API Key + 模型名（默认 `gpt-4.1-mini`），调用 `/v1/responses` 接口 |
+| **本地 (local)** | 离线规则引擎 + 端侧处理（摘要/待办/分类；翻译需 OpenAI） | 无 |
 
 > 🔐 所有密钥（邮箱授权码、API Key、OAuth Token）均存储于 **iOS Keychain**（见 `Core/Security/SecureStore.swift`），不写入明文、不上传服务器。
 
@@ -71,7 +70,7 @@ AI 能力通过统一的 Provider 抽象接入，可在「设置」中切换：
 
 - **UI**：SwiftUI + WidgetKit
 - **数据持久化**：SwiftData（`@Model`）
-- **网络**：`Network.framework`（自研 IMAP / SMTP 客户端，TLS / STARTTLS）
+- **网络**：`Network.framework`（自研 IMAP / SMTP 客户端，隐式 TLS；993/465 端口）
 - **端侧 AI**：Core ML、Vision（OCR）、本地向量检索
 - **系统集成**：EventKit（日历）、UserNotifications（推送）、Keychain（密钥）
 - **工程管理**：[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`project.yml` 声明式生成工程）
@@ -88,11 +87,11 @@ MailAI/
 │   ├── Reminder/           # EventKit 日历提醒
 │   └── Security/           # Keychain 封装 SecureStore
 ├── Features/
-│   ├── Mail/               # 邮件列表、详情、撰写、登录、语义搜索
+│   ├── Mail/               # 邮件列表、详情、撰写、登录、智能搜索
 │   ├── Todo/               # 待办列表与服务
 │   ├── TimeCapsule/        # 时间胶囊
 │   ├── Translation/        # 翻译列表
-│   └── Settings/           # 设置、分类规则、模型管理、主题、小组件
+│   └── Settings/           # 设置、分类规则、主题、小组件
 ├── Shared/                 # 数据模型、扩展、通用组件、主题
 └── Resources/              # Assets、Info.plist、entitlements
 
@@ -135,7 +134,7 @@ xcodebuild -project MailAI.xcodeproj -scheme MailAI \
 ## 🔒 隐私设计
 
 - 邮件数据在本地处理，端侧 AI（分类 / 向量检索 / OCR）默认不出设备。
-- 仅当用户主动选择云端 Provider（OpenAI / Anthropic）并填写 Key 时，相关邮件文本才会发送至对应服务用于摘要/翻译。
+- 仅当用户主动选择 OpenAI 并填写 Key 时，相关邮件文本才会发送至对应服务用于摘要/翻译。
 - 所有凭据通过 Keychain 加密存储。
 
 ## 🧪 测试

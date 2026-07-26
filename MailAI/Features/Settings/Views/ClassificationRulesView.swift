@@ -305,7 +305,7 @@ struct RuleEditorView: View {
                             .foregroundColor(.secondary)
                             .font(.caption)
                     } else {
-                        ForEach(Array(conditions.enumerated()), id: \.element.id) { index, condition in
+                        ForEach(Array(conditions.enumerated()), id: \.offset) { index, condition in
                             ConditionRow(condition: condition) {
                                 editingConditionIndex = index
                             }
@@ -475,7 +475,20 @@ struct ConditionEditorView: View {
 
     @State private var conditionType: ConditionType = .subjectContains
     @State private var keyword: String = ""
-    @State private var keywords: String = ""
+    @State private var validationError: String?
+
+    /// 支持逗号分隔的条件类型（主题/正文有对应的 *ContainsAny 条件）
+    private var supportsMultipleKeywords: Bool {
+        conditionType == .subjectContains || conditionType == .bodyContains
+    }
+
+    /// 按英文/中文逗号拆分关键词，去除空白与空项
+    private var keywordList: [String] {
+        keyword
+            .split(whereSeparator: { $0 == "," || $0 == "，" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 
     enum ConditionType: String, CaseIterable {
         case senderContains = "发件人"
@@ -514,9 +527,21 @@ struct ConditionEditorView: View {
                         .autocapitalization(.none)
                         .autocorrectionDisabled()
 
-                    Text("提示：可输入多个关键词，用逗号分隔")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    if supportsMultipleKeywords {
+                        Text("提示：可输入多个关键词，用逗号分隔，任一匹配即生效")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("提示：仅支持单个关键词")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
+                    if let error = validationError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
                 }
 
                 Section {
@@ -524,7 +549,7 @@ struct ConditionEditorView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    Text("发件人：boss, manager")
+                    Text("发件人：boss")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -532,7 +557,7 @@ struct ConditionEditorView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    Text("域名：company.com, gmail.com")
+                    Text("域名：company.com")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -576,18 +601,38 @@ struct ConditionEditorView: View {
     }
 
     private func saveCondition() {
-        let trimmedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        validationError = nil
+
+        // 按逗号（含中文逗号）拆分关键词
+        let keywords = keywordList
+        guard let firstKeyword = keywords.first else {
+            validationError = "请输入有效的关键词"
+            return
+        }
 
         let newCondition: RuleCondition
         switch conditionType {
         case .senderContains:
-            newCondition = .senderContains(trimmedKeyword)
+            guard keywords.count == 1 else {
+                validationError = "发件人条件仅支持单个关键词"
+                return
+            }
+            newCondition = .senderContains(firstKeyword)
         case .subjectContains:
-            newCondition = .subjectContains(trimmedKeyword)
+            // 多个关键词使用「任一匹配」条件，避免整串关键词永远匹配不上
+            newCondition = keywords.count > 1
+                ? .subjectContainsAny(keywords)
+                : .subjectContains(firstKeyword)
         case .bodyContains:
-            newCondition = .bodyContains(trimmedKeyword)
+            newCondition = keywords.count > 1
+                ? .bodyContainsAny(keywords)
+                : .bodyContains(firstKeyword)
         case .senderDomain:
-            newCondition = .senderDomain(trimmedKeyword)
+            guard keywords.count == 1 else {
+                validationError = "域名条件仅支持单个关键词"
+                return
+            }
+            newCondition = .senderDomain(firstKeyword)
         }
 
         onSave(newCondition)

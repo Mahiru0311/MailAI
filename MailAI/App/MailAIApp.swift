@@ -1,10 +1,12 @@
 import SwiftUI
 import SwiftData
 
-// 全局登录 sheet 状态
+// 全局登录 sheet 状态与深链目标
 class GlobalState: ObservableObject {
     static let shared = GlobalState()
     @Published var showLoginSheet = false
+    /// 小组件深链要跳转的 Tab（由 MainTabView 消费后清空）
+    @Published var pendingTab: TabItem?
     private init() {}
 
     func triggerLogin() {
@@ -33,6 +35,24 @@ struct MailAIApp: App {
                 .preferredColorScheme(theme.colorScheme)
                 .environmentObject(theme)
                 .environmentObject(globalState)
+                .onOpenURL { url in
+                    Self.handleDeepLink(url)
+                }
+        }
+    }
+
+    /// 处理 mailai:// 深链（小组件点击等）
+    private static func handleDeepLink(_ url: URL) {
+        guard url.scheme == "mailai" else { return }
+        switch url.host {
+        case "login":
+            GlobalState.shared.triggerLogin()
+        case "todos":
+            GlobalState.shared.pendingTab = .todo
+        case "inbox", "compose", "email":
+            GlobalState.shared.pendingTab = .mailbox
+        default:
+            GlobalState.shared.pendingTab = .mailbox
         }
     }
 
@@ -60,44 +80,19 @@ struct MailAIApp: App {
     }
 }
 
-// MARK: - App Delegate 处理 Google 登录回调
+// MARK: - App Delegate
 
 class AppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // SMTP 冒烟测试是纯开发工具，只允许出现在调试构建里
+        #if DEBUG
         Task { @MainActor in
             await SMTPDebugSmokeRunner.runIfRequested()
         }
+        #endif
         return true
     }
-
-    // 处理 Google 登录回调 URL
-    func application(
-        _ app: UIApplication,
-        open url: URL,
-        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
-    ) -> Bool {
-        // 检查是否是 mailai:// 登录 URL
-        if url.scheme == "mailai" || url.host == "login" {
-            GlobalState.shared.triggerLogin()
-            return true
-        }
-
-        // 通知 EmailService 处理 Google 登录回调
-        NotificationCenter.default.post(
-            name: .handleGoogleSignInCallback,
-            object: nil,
-            userInfo: ["url": url]
-        )
-
-        return GIDSignIn.sharedInstance.handle(url)
-    }
-}
-
-// MARK: - 通知名称扩展
-
-extension Notification.Name {
-    static let handleGoogleSignInCallback = Notification.Name("handleGoogleSignInCallback")
 }

@@ -10,13 +10,11 @@ class TimeCapsuleViewModel: ObservableObject {
 
     private let aiService = AIService()
 
-    /// 刷新数据
+    /// 刷新数据（邮件数据由 @Query 自动更新，这里清空旧摘要促使重新生成）
     func refresh() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        // 模拟刷新
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        summary = nil
+        error = nil
+        keyEvents = []
     }
 
     /// 生成 AI 摘要

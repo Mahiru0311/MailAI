@@ -3,8 +3,7 @@ import SwiftUI
 // MARK: - 主题设置视图
 
 struct ThemeSettingsView: View {
-    @StateObject private var theme = DarkModeTheme.shared
-    @State private var selectedAccentColor: AccentColorOption = .blue
+    @ObservedObject private var theme = DarkModeTheme.shared
 
     var body: some View {
         List {
@@ -38,37 +37,6 @@ struct ThemeSettingsView: View {
                 Text("选择应用的显示模式。深色模式可以减少眼睛疲劳并节省电量。")
             }
 
-            // 强调色
-            Section {
-                ForEach(AccentColorOption.allCases, id: \.self) { option in
-                    Button {
-                        selectedAccentColor = option
-                    } label: {
-                        HStack {
-                            Circle()
-                                .fill(option.color)
-                                .frame(width: 28, height: 28)
-                                .overlay {
-                                    if selectedAccentColor == option {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.bold())
-                                            .foregroundColor(.white)
-                                    }
-                                }
-
-                            Text(option.displayName)
-                                .foregroundColor(.primary)
-
-                            Spacer()
-                        }
-                    }
-                }
-            } header: {
-                Text("强调色")
-            } footer: {
-                Text("选择强调色将影响整个应用中的按钮、链接等元素的颜色。")
-            }
-
             // 预览
             Section {
                 VStack(spacing: 16) {
@@ -90,55 +58,6 @@ struct ThemeSettingsView: View {
         }
         .navigationTitle("主题设置")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            loadAccentColor()
-        }
-    }
-
-    private func loadAccentColor() {
-        if let savedColor = UserDefaults.standard.string(forKey: "accentColorOption"),
-           let option = AccentColorOption(rawValue: savedColor) {
-            selectedAccentColor = option
-        }
-    }
-}
-
-// MARK: - 强调色选项
-
-enum AccentColorOption: String, CaseIterable {
-    case blue = "blue"
-    case purple = "purple"
-    case pink = "pink"
-    case red = "red"
-    case orange = "orange"
-    case yellow = "yellow"
-    case green = "green"
-    case teal = "teal"
-
-    var displayName: String {
-        switch self {
-        case .blue: return "蓝色"
-        case .purple: return "紫色"
-        case .pink: return "粉色"
-        case .red: return "红色"
-        case .orange: return "橙色"
-        case .yellow: return "黄色"
-        case .green: return "绿色"
-        case .teal: return "青色"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .blue: return Color(hex: "#007AFF")
-        case .purple: return Color(hex: "#AF52DE")
-        case .pink: return Color(hex: "#FF2D55")
-        case .red: return Color(hex: "#FF3B30")
-        case .orange: return Color(hex: "#FF9500")
-        case .yellow: return Color(hex: "#FFCC00")
-        case .green: return Color(hex: "#34C759")
-        case .teal: return Color(hex: "#5AC8FA")
-        }
     }
 }
 

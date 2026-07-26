@@ -18,7 +18,14 @@ struct AvatarView: View {
         let colors: [Color] = [
             .blue, .green, .orange, .purple, .pink, .red, .teal, .indigo
         ]
-        let index = abs(name.hashValue) % colors.count
+        // String.hashValue 每次启动随机种子不同，会导致同一发件人的头像颜色每次启动都变；
+        // 用稳定的 FNV-1a 哈希保证颜色一致
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in name.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        let index = Int(hash % UInt64(colors.count))
         return colors[index]
     }
 

@@ -13,7 +13,7 @@ struct TimeCapsuleView: View {
 
     var filteredEmails: [Email] {
         let startDate: Date
-        let endDate = Date()
+        var endDate = Date()
 
         switch selectedRange {
         case .week:
@@ -23,6 +23,10 @@ struct TimeCapsuleView: View {
         case .custom:
             guard let customStart = customStartDate else { return [] }
             startDate = customStart
+            // 自定义范围要尊重用户选择的结束日期（取当天末尾）
+            if let customEnd = customEndDate {
+                endDate = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: customEnd)) ?? customEnd
+            }
         }
 
         return emails.filter { $0.date >= startDate && $0.date <= endDate }
@@ -47,7 +51,7 @@ struct TimeCapsuleView: View {
 
                     // AI 摘要卡片
                     if !filteredEmails.isEmpty {
-                        AISummarySection(emails: filteredEmails)
+                        AISummarySection(emails: filteredEmails, viewModel: viewModel)
                     }
 
                     // 关键事件时间线
@@ -275,8 +279,7 @@ struct DailyEmailCount: Identifiable {
 
 struct AISummarySection: View {
     let emails: [Email]
-    @State private var summary: String?
-    @State private var isLoading = false
+    @ObservedObject var viewModel: TimeCapsuleViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -289,19 +292,24 @@ struct AISummarySection: View {
                 Spacer()
 
                 Button(action: generateSummary) {
-                    if isLoading {
+                    if viewModel.isLoading {
                         ProgressView()
                             .scaleEffect(0.8)
                     } else {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
+                .disabled(viewModel.isLoading)
             }
 
-            if let summary = summary {
+            if let summary = viewModel.summary {
                 Text(summary)
                     .font(.subheadline)
                     .foregroundColor(.primary)
+            } else if let error = viewModel.error {
+                Text("摘要生成失败：\(error.localizedDescription)")
+                    .font(.subheadline)
+                    .foregroundColor(.red)
             } else {
                 Text("点击刷新按钮生成摘要")
                     .font(.subheadline)
@@ -314,20 +322,9 @@ struct AISummarySection: View {
     }
 
     private func generateSummary() {
-        isLoading = true
-        // 模拟 AI 生成摘要
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            summary = """
-            本周共收到 \(emails.count) 封邮件：
-
-            • 重点事项：项目评审会议、项目进度汇报
-            • 需要跟进：代码审查反馈待处理
-            • 社交活动：周末聚会邀请
-            • 日常通知：订阅服务续期提醒
-
-            建议：优先处理星标邮件中的待办事项。
-            """
-            isLoading = false
+        // 真实调用 AI 摘要（配置 OpenAI 时走 API，否则走本地 TextRank）
+        Task {
+            await viewModel.generateSummary(for: emails)
         }
     }
 }

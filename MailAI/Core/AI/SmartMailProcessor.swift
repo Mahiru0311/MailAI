@@ -17,8 +17,9 @@ class SmartMailProcessor: ObservableObject {
     private let reminderService = ReminderService()
     private let todoService = TodoService()
 
-    // 设置
-    @Published var settings = SmartMailSettings()
+    // 设置（从 UserDefaults 读取，与设置页 SmartMailSettingsView 的 @AppStorage 键保持一致，
+    // 否则设置页的开关对实际处理零生效）
+    @Published var settings = SmartMailSettings.load()
 
     // MARK: - 设置
 
@@ -39,6 +40,30 @@ class SmartMailProcessor: ObservableObject {
         var classifyWork = true
         // 是否分类生活邮件
         var classifyPersonal = true
+
+        /// 从 UserDefaults 读取设置页持久化的开关（键未写入过时用默认值 true/60）
+        static func load() -> SmartMailSettings {
+            let defaults = UserDefaults.standard
+            func bool(_ key: String) -> Bool {
+                defaults.object(forKey: key) == nil ? true : defaults.bool(forKey: key)
+            }
+            var settings = SmartMailSettings()
+            settings.enableSmartClassification = bool("smartMailEnableClassification")
+            settings.autoExtractTodos = bool("smartMailAutoExtractTodos")
+            settings.autoAddToCalendar = bool("smartMailAutoAddToCalendar")
+            settings.sendNotifications = bool("smartMailSendNotifications")
+            let minutes = defaults.integer(forKey: "smartMailReminderMinutesBefore")
+            settings.reminderMinutesBefore = minutes > 0 ? minutes : 60
+            settings.classifyAdvertisements = bool("smartMailClassifyAdvertisements")
+            settings.classifyWork = bool("smartMailClassifyWork")
+            settings.classifyPersonal = bool("smartMailClassifyPersonal")
+            return settings
+        }
+    }
+
+    /// 重新读取设置（设置页更改后、开始处理前调用）
+    func reloadSettings() {
+        settings = SmartMailSettings.load()
     }
 
     // MARK: - 处理结果
@@ -82,6 +107,7 @@ class SmartMailProcessor: ObservableObject {
 
     /// 处理单封邮件
     func processEmail(_ email: Email) async throws -> ProcessingResult {
+        reloadSettings()
         isProcessing = true
         defer { isProcessing = false }
 
@@ -150,6 +176,7 @@ class SmartMailProcessor: ObservableObject {
 
     /// 批量处理邮件
     func processEmails(_ emails: [Email]) async throws -> ProcessingResult {
+        reloadSettings()
         isProcessing = true
         processingProgress = 0
         defer {
@@ -364,16 +391,32 @@ class SmartMailProcessor: ObservableObject {
     // MARK: - 通知提醒
 
     /// 为待办事项安排提醒通知
+    /// - 有截止日期：按截止日期提前 reminderMinutesBefore 分钟提醒
+    /// - 无截止日期：安排在次日上午 9 点提醒（不再用当前时间安排落在过去、永不送达的"立即提醒"）
     private func scheduleReminder(for todo: ExtractedTodo) async throws {
         // 请求权限
         _ = try await reminderService.requestNotificationAccess()
 
-        // 创建提醒
+        let reminderDate: Date
+        let minutesBefore: Int
+
+        if let dueDate = todo.dueDate {
+            reminderDate = dueDate
+            minutesBefore = settings.reminderMinutesBefore
+        } else {
+            // 次日上午 9:00
+            let calendar = Calendar.current
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
+            reminderDate = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) ?? tomorrow
+            minutesBefore = 0
+        }
+
+        // 创建提醒（失败会抛出，调用方只在成功时计数）
         try await reminderService.scheduleReminderNotification(
             title: "📧 邮件待办提醒",
             body: todo.title,
-            date: todo.dueDate ?? Date(),
-            minutesBefore: settings.reminderMinutesBefore,
+            date: reminderDate,
+            minutesBefore: minutesBefore,
             identifier: "mail_todo_\(todo.id)"
         )
     }

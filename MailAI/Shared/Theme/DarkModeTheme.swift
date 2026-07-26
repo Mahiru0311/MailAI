@@ -7,8 +7,8 @@ import UIKit
 class DarkModeTheme: ObservableObject {
     static let shared = DarkModeTheme()
 
-    @AppStorage("userInterfaceStyle") private var userInterfaceStyle: String = "system"
-    @AppStorage("appThemeMode") private var appThemeMode: String = "system"
+    /// UserDefaults 持久化键
+    private static let storageKey = "appThemeMode"
 
     enum ThemeMode: String, CaseIterable {
         case system = "system"
@@ -32,9 +32,18 @@ class DarkModeTheme: ObservableObject {
         }
     }
 
-    var currentMode: ThemeMode {
-        get { ThemeMode(rawValue: appThemeMode) ?? .system }
-        set { appThemeMode = newValue.rawValue }
+    /// 当前主题模式
+    /// 注意：使用 @Published + didSet 手动持久化，
+    /// 不能用 @AppStorage —— @AppStorage 放在 ObservableObject 中不会触发 objectWillChange，主题切换不会实时生效。
+    @Published var currentMode: ThemeMode {
+        didSet {
+            UserDefaults.standard.set(currentMode.rawValue, forKey: Self.storageKey)
+        }
+    }
+
+    private init() {
+        let stored = UserDefaults.standard.string(forKey: Self.storageKey)
+        currentMode = stored.flatMap { ThemeMode(rawValue: $0) } ?? .system
     }
 
     var colorScheme: ColorScheme? {

@@ -227,6 +227,7 @@ struct LoginContentView: View {
 struct EmailSetupContentView: View {
     let provider: EmailProvider
     let onSuccess: () -> Void
+    @Environment(\.dismiss) private var dismiss
     // 使用 EmailService 内部的 imapService，确保连接状态被正确共享
     private var imapService: IMAPEmailService { EmailService.shared.imapService }
     @State private var email = ""
@@ -292,7 +293,7 @@ struct EmailSetupContentView: View {
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") {
-                    // 返回上一页
+                    dismiss()
                 }
             }
             ToolbarItem(placement: .confirmationAction) {

@@ -504,6 +504,12 @@ struct AddTodoView: View {
 
                 Section("截止日期") {
                     Toggle("设置截止日期", isOn: $hasDueDate)
+                        .onChange(of: hasDueDate) { _, enabled in
+                            // 打开开关即给默认日期，避免用户不拨动选择器时截止日期静默丢失
+                            if enabled && dueDate == nil {
+                                dueDate = Date()
+                            }
+                        }
                     if hasDueDate {
                         DatePicker("选择日期", selection: Binding(
                             get: { dueDate ?? Date() },

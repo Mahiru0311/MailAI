@@ -1,18 +1,25 @@
 import Foundation
 import SwiftData
-import simd
 
-// MARK: - 向量存储服务
+// MARK: - 本地检索索引服务
 
+/// 本地邮件检索索引：存储邮件纯文本字段，使用词项匹配 + 中文字符 bigram 匹配打分检索。
+/// （不再使用伪向量余弦相似度冒充语义搜索）
 @MainActor
 class VectorStore: ObservableObject {
     @Published var isIndexing = false
     @Published var indexedCount = 0
 
     private var vectors: [VectorEntry] = []
-    private let embeddingDimension = 384  // 默认嵌入维度
-    private let maxVectorsInMemory = 10000
     private var hasUnsavedChanges = false
+
+    /// 检索词项缓存（按邮件 ID），避免每次搜索重复分词
+    private var termsCache: [String: DocumentTerms] = [:]
+
+    /// 索引正文最大保留长度（避免索引文件无限膨胀）
+    private let maxIndexedBodyLength = 4000
+    /// 批量索引时每多少封保存一次
+    private let saveBatchSize = 20
 
     // MARK: - 索引管理
 
@@ -26,22 +33,7 @@ class VectorStore: ObservableObject {
             return
         }
 
-        // 生成嵌入向量
-        let textToIndex = "\(email.subject) \(email.senderName) \(email.body)"
-        let embedding = await generateEmbedding(for: textToIndex)
-
-        let entry = VectorEntry(
-            id: email.id,
-            vector: embedding,
-            metadata: [
-                "subject": email.subject,
-                "sender": email.senderName,
-                "date": email.date.timeIntervalSince1970,
-                "snippet": email.snippet
-            ]
-        )
-
-        vectors.append(entry)
+        vectors.append(makeEntry(for: email))
         indexedCount = vectors.count
         hasUnsavedChanges = true
 
@@ -49,61 +41,43 @@ class VectorStore: ObservableObject {
         await saveIndex()
     }
 
-    /// 批量索引邮件（优化版，减少保存次数）
+    /// 批量索引邮件（分批保存，减少 I/O）
     func indexEmails(_ emails: [Email]) async {
         isIndexing = true
-        defer {
-            isIndexing = false
-            // 确保最后保存一次
-            Task { await saveIndex() }
-        }
+        defer { isIndexing = false }
 
         print("[VectorStore] 开始批量索引 \(emails.count) 封邮件")
 
-        // 获取已索引的 ID 集合
-        let existingIds = Set(vectors.map { $0.id })
-
-        var newVectors: [VectorEntry] = []
+        // 已索引的 ID 集合（含本批次内已处理的，避免批内重复）
+        var knownIds = Set(vectors.map { $0.id })
+        var pendingEntries: [VectorEntry] = []
 
         for (index, email) in emails.enumerated() {
             // 跳过已索引的邮件
-            if existingIds.contains(email.id) {
+            if knownIds.contains(email.id) {
                 continue
             }
+            knownIds.insert(email.id)
+            pendingEntries.append(makeEntry(for: email))
 
-            // 生成嵌入向量
-            let textToIndex = "\(email.subject) \(email.senderName) \(email.body)"
-            let embedding = await generateEmbedding(for: textToIndex)
-
-            let entry = VectorEntry(
-                id: email.id,
-                vector: embedding,
-                metadata: [
-                    "subject": email.subject,
-                    "sender": email.senderName,
-                    "date": email.date.timeIntervalSince1970,
-                    "snippet": email.snippet
-                ]
-            )
-
-            newVectors.append(entry)
-
-            // 每 20 封邮件保存一次，减少 I/O
-            if newVectors.count % 20 == 0 {
-                vectors.append(contentsOf: newVectors)
+            // 每 saveBatchSize 封保存一次；追加后必须清空暂存数组，避免重复追加
+            if pendingEntries.count >= saveBatchSize {
+                vectors.append(contentsOf: pendingEntries)
+                pendingEntries.removeAll()
                 indexedCount = vectors.count
+                hasUnsavedChanges = true
                 await saveIndex()
                 print("[VectorStore] 已索引 \(index + 1)/\(emails.count) 封邮件")
             }
         }
 
-        // 添加剩余的向量
-        if !newVectors.isEmpty {
-            vectors.append(contentsOf: newVectors)
+        // 添加剩余的条目
+        if !pendingEntries.isEmpty {
+            vectors.append(contentsOf: pendingEntries)
             indexedCount = vectors.count
+            hasUnsavedChanges = true
         }
 
-        hasUnsavedChanges = true
         await saveIndex()
         print("[VectorStore] 批量索引完成，共 \(vectors.count) 封邮件")
     }
@@ -111,6 +85,7 @@ class VectorStore: ObservableObject {
     /// 删除邮件索引
     func removeIndex(for emailId: String) {
         vectors.removeAll { $0.id == emailId }
+        termsCache.removeValue(forKey: emailId)
         indexedCount = vectors.count
         hasUnsavedChanges = true
     }
@@ -118,15 +93,22 @@ class VectorStore: ObservableObject {
     /// 清空所有索引
     func clearIndex() {
         vectors.removeAll()
+        termsCache.removeAll()
         indexedCount = 0
         hasUnsavedChanges = false
+
+        if let url = try? VectorStore.indexFileURL() {
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        // 清理历史版本遗留在 UserDefaults 中的索引数据
         UserDefaults.standard.removeObject(forKey: "vector_index_data")
         UserDefaults.standard.removeObject(forKey: "vector_index_version")
     }
 
-    // MARK: - 语义搜索
+    // MARK: - 本地检索
 
-    /// 语义搜索邮件
+    /// 本地打分检索：查询词项与主题/发件人/正文匹配，主题命中加权，得分归一化到 0-1
     func search(query: String, limit: Int = 10) async -> [SearchResult] {
         print("[VectorStore] 开始搜索: \(query)")
 
@@ -136,92 +118,149 @@ class VectorStore: ObservableObject {
             return []
         }
 
-        let queryEmbedding = await generateEmbedding(for: query)
-
-        // 计算余弦相似度
-        var results: [(id: String, score: Float, metadata: [String: Any])] = []
-
-        for entry in vectors {
-            let similarity = cosineSimilarity(queryEmbedding, entry.vector)
-            results.append((entry.id, similarity, entry.metadata))
+        let queryTerms = VectorStore.searchTerms(in: query)
+        guard !queryTerms.isEmpty else {
+            return []
         }
 
-        // 按相似度排序
-        results.sort { $0.score > $1.score }
+        var scored: [(entry: VectorEntry, score: Float)] = []
 
-        let searchResults = Array(results.prefix(limit)).map { result in
+        for entry in vectors {
+            let score = relevanceScore(queryTerms: queryTerms, entry: entry)
+            if score > 0 {
+                scored.append((entry, score))
+            }
+        }
+
+        // 按得分排序
+        scored.sort { $0.score > $1.score }
+
+        let searchResults = scored.prefix(limit).map { item in
             SearchResult(
-                emailId: result.id,
-                score: result.score,
-                subject: result.metadata["subject"] as? String ?? "",
-                sender: result.metadata["sender"] as? String ?? "",
-                snippet: result.metadata["snippet"] as? String ?? ""
+                emailId: item.entry.id,
+                score: item.score,
+                subject: item.entry.subject,
+                sender: item.entry.sender,
+                snippet: item.entry.snippet
             )
         }
 
         print("[VectorStore] 搜索完成，找到 \(searchResults.count) 个结果")
-        return searchResults
+        return Array(searchResults)
     }
 
-    // MARK: - 嵌入生成
+    // MARK: - 打分实现
 
-    /// 生成文本嵌入向量
-    private func generateEmbedding(for text: String) async -> [Float] {
-        // 简化的词袋嵌入（实际应用中应使用 Transformer 模型）
-        let words = tokenize(text)
-        var embedding = [Float](repeating: 0, count: embeddingDimension)
-
-        for (index, word) in words.prefix(embeddingDimension).enumerated() {
-            // 使用简单的哈希来分布词向量
-            let hash = abs(word.hashValue)
-            embedding[index] = Float(hash % 100) / 100.0
-        }
-
-        // 归一化
-        let magnitude = sqrt(embedding.reduce(0) { $0 + $1 * $1 })
-        if magnitude > 0 {
-            embedding = embedding.map { $0 / magnitude }
-        }
-
-        return embedding
+    /// 各字段权重（主题命中权重最高）
+    private enum FieldWeight {
+        static let subject: Float = 3
+        static let sender: Float = 2
+        static let body: Float = 1
+        static let total: Float = subject + sender + body
     }
 
-    /// 文本分词
-    private func tokenize(_ text: String) -> [String] {
-        let cleaned = text.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty && $0.count > 2 }
-        return cleaned
-    }
+    /// 计算查询与单封邮件的相关性得分（归一化到 0-1）
+    private func relevanceScore(queryTerms: Set<String>, entry: VectorEntry) -> Float {
+        let documentTerms = terms(for: entry)
 
-    /// 计算余弦相似度
-    private func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
-        guard a.count == b.count else { return 0 }
-
-        var dotProduct: Float = 0
-        var normA: Float = 0
-        var normB: Float = 0
-
-        for i in 0..<a.count {
-            dotProduct += a[i] * b[i]
-            normA += a[i] * a[i]
-            normB += b[i] * b[i]
+        // 单字段命中比例 = 命中的查询词项数 / 查询词项总数
+        func hitRatio(_ fieldTerms: Set<String>) -> Float {
+            guard !fieldTerms.isEmpty else { return 0 }
+            let hits = queryTerms.intersection(fieldTerms).count
+            return Float(hits) / Float(queryTerms.count)
         }
 
-        let denominator = sqrt(normA) * sqrt(normB)
-        return denominator > 0 ? dotProduct / denominator : 0
+        let weighted = hitRatio(documentTerms.subject) * FieldWeight.subject
+            + hitRatio(documentTerms.sender) * FieldWeight.sender
+            + hitRatio(documentTerms.body) * FieldWeight.body
+
+        return weighted / FieldWeight.total
+    }
+
+    /// 获取（并缓存）单封邮件各字段的检索词项
+    private func terms(for entry: VectorEntry) -> DocumentTerms {
+        if let cached = termsCache[entry.id] {
+            return cached
+        }
+
+        let computed = DocumentTerms(
+            subject: VectorStore.searchTerms(in: entry.subject),
+            sender: VectorStore.searchTerms(in: entry.sender),
+            body: VectorStore.searchTerms(in: entry.body)
+        )
+        termsCache[entry.id] = computed
+        return computed
+    }
+
+    /// 提取检索词项：拉丁字母/数字按词切分（长度 >= 2），CJK 文本按字符 bigram 切分
+    private static func searchTerms(in text: String) -> Set<String> {
+        var terms = Set<String>()
+        var latinBuffer = ""
+        var cjkBuffer: [Character] = []
+
+        func flushLatin() {
+            if latinBuffer.count >= 2 {
+                terms.insert(latinBuffer)
+            }
+            latinBuffer = ""
+        }
+
+        func flushCJK() {
+            if cjkBuffer.count == 1 {
+                terms.insert(String(cjkBuffer[0]))
+            } else if cjkBuffer.count >= 2 {
+                for index in 0..<(cjkBuffer.count - 1) {
+                    terms.insert(String(cjkBuffer[index]) + String(cjkBuffer[index + 1]))
+                }
+            }
+            cjkBuffer = []
+        }
+
+        for character in text.lowercased() {
+            if character.isCJKLike {
+                flushLatin()
+                cjkBuffer.append(character)
+            } else if character.isLetter || character.isNumber {
+                flushCJK()
+                latinBuffer.append(character)
+            } else {
+                flushLatin()
+                flushCJK()
+            }
+        }
+        flushLatin()
+        flushCJK()
+
+        return terms
     }
 
     // MARK: - 持久化
 
-    /// 保存索引到本地
+    /// 索引文件位置：Application Support/MailAI/semantic-index.json
+    /// （索引包含邮件全文，不应存放在 UserDefaults 中）
+    private static func indexFileURL() throws -> URL {
+        let fileManager = FileManager.default
+        let baseURL = try fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let directory = baseURL.appendingPathComponent("MailAI", isDirectory: true)
+        if !fileManager.fileExists(atPath: directory.path) {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        return directory.appendingPathComponent("semantic-index.json")
+    }
+
+    /// 保存索引到本地文件
     private func saveIndex() async {
-        guard hasUnsavedChanges || vectors.isEmpty == false else { return }
+        guard hasUnsavedChanges else { return }
 
         do {
             let data = try JSONEncoder().encode(vectors)
-            UserDefaults.standard.set(data, forKey: "vector_index_data")
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "vector_index_version")
+            let url = try VectorStore.indexFileURL()
+            try data.write(to: url, options: .atomic)
             hasUnsavedChanges = false
             print("[VectorStore] 索引已保存，大小: \(data.count) bytes")
         } catch {
@@ -231,55 +270,80 @@ class VectorStore: ObservableObject {
 
     /// 加载索引
     func loadIndex() async {
-        guard let data = UserDefaults.standard.data(forKey: "vector_index_data") else {
-            print("[VectorStore] 没有找到保存的索引")
-            return
-        }
+        // 清理历史版本遗留在 UserDefaults 中的索引数据（含邮件全文）
+        UserDefaults.standard.removeObject(forKey: "vector_index_data")
+        UserDefaults.standard.removeObject(forKey: "vector_index_version")
 
         do {
+            let url = try VectorStore.indexFileURL()
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                print("[VectorStore] 没有找到保存的索引")
+                return
+            }
+
+            let data = try Data(contentsOf: url)
             vectors = try JSONDecoder().decode([VectorEntry].self, from: data)
+            termsCache.removeAll()
             indexedCount = vectors.count
             print("[VectorStore] 成功加载 \(vectors.count) 条索引")
         } catch {
             print("[VectorStore] 加载索引失败: \(error)")
         }
     }
+
+    // MARK: - 私有辅助
+
+    private func makeEntry(for email: Email) -> VectorEntry {
+        VectorEntry(
+            id: email.id,
+            subject: email.subject,
+            sender: email.senderName,
+            snippet: email.snippet,
+            body: String(email.body.prefix(maxIndexedBodyLength)),
+            date: email.date.timeIntervalSince1970
+        )
+    }
 }
 
-// MARK: - 向量条目
+// MARK: - 文档词项
 
+/// 单封邮件各字段的检索词项（内存缓存，不持久化）
+private struct DocumentTerms {
+    let subject: Set<String>
+    let sender: Set<String>
+    let body: Set<String>
+}
+
+// MARK: - CJK 字符判断
+
+private extension Character {
+    /// 是否为 CJK 类字符（汉字/假名/谚文）。这类文字没有空格分词，按字符 bigram 处理
+    var isCJKLike: Bool {
+        guard let scalar = unicodeScalars.first else { return false }
+        switch scalar.value {
+        case 0x3040...0x30FF,   // 日文假名
+             0x3400...0x4DBF,   // CJK 扩展 A
+             0x4E00...0x9FFF,   // CJK 统一汉字
+             0xF900...0xFAFF,   // CJK 兼容汉字
+             0xAC00...0xD7AF:   // 谚文音节
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - 索引条目
+
+/// 索引条目：存储邮件的纯文本字段供本地检索
 struct VectorEntry: Codable {
     let id: String
-    let vector: [Float]
-    let metadata: [String: Any]
-
-    enum CodingKeys: String, CodingKey {
-        case id, vector, metadata
-    }
-
-    init(id: String, vector: [Float], metadata: [String: Any]) {
-        self.id = id
-        self.vector = vector
-        self.metadata = metadata
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        vector = try container.decode([Float].self, forKey: .vector)
-
-        let metadataData = try container.decode(Data.self, forKey: .metadata)
-        metadata = (try? JSONDecoder().decode([String: String].self, from: metadataData)) ?? [:]
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(id, forKey: .id)
-        try container.encode(vector, forKey: .vector)
-
-        let metadataData = try JSONEncoder().encode(metadata.mapValues { "\($0)" })
-        try container.encode(metadataData, forKey: .metadata)
-    }
+    let subject: String
+    let sender: String
+    let snippet: String
+    /// 正文纯文本（截断保存，供检索）
+    let body: String
+    let date: TimeInterval
 }
 
 // MARK: - 搜索结果

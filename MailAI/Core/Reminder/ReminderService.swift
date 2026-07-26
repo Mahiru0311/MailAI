@@ -161,6 +161,10 @@ class ReminderService: ObservableObject {
             body = "来自邮件: \(email.subject)"
         }
 
+        // ExtractedTodo.id 每次提取都会重新生成，不能用作通知标识符，
+        // 否则同一待办每次提取都会重复注册提醒；改用内容派生的稳定标识
+        let stableIdentifier = "todo_\(todo.title)_\(todo.dueDate?.timeIntervalSince1970 ?? 0)"
+
         if let dueDate = todo.dueDate {
             // 使用提前1小时提醒
             try await scheduleReminderNotification(
@@ -168,7 +172,7 @@ class ReminderService: ObservableObject {
                 body: body,
                 date: dueDate,
                 minutesBefore: 60,
-                identifier: "todo_\(todo.id)"
+                identifier: stableIdentifier
             )
         } else {
             // 没有截止日期，立即发送通知
@@ -176,7 +180,7 @@ class ReminderService: ObservableObject {
                 title: title,
                 body: body,
                 date: Date().addingTimeInterval(60), // 1分钟后
-                identifier: "todo_\(todo.id)"
+                identifier: stableIdentifier
             )
         }
     }

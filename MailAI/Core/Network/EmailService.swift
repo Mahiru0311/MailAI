@@ -245,16 +245,15 @@ class EmailService: ObservableObject {
 
         // 根据提供商选择获取方式
         if currentProvider == .gmail {
-            // Gmail 使用 API
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            // Gmail 使用 API（401 时自动刷新 token 重试）
+            return try await withGmailToken { accessToken in
+                try await self.imapGmailService.fetchEmails(
+                    folder: folder.rawValue,
+                    accessToken: accessToken,
+                    maxResults: limit,
+                    offset: offset
+                )
             }
-            return try await imapGmailService.fetchEmails(
-                folder: folder.rawValue,
-                accessToken: accessToken,
-                maxResults: limit,
-                offset: offset
-            )
         } else {
             // IMAP 邮箱
             print("[EmailService] 使用 IMAP 获取邮件")
@@ -269,10 +268,9 @@ class EmailService: ObservableObject {
         }
 
         if currentProvider == .gmail {
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            return try await withGmailToken { accessToken in
+                try await self.imapGmailService.fetchEmailDetail(messageId: messageId, accessToken: accessToken)
             }
-            return try await imapGmailService.fetchEmailDetail(messageId: messageId, accessToken: accessToken)
         } else {
             return try await imapService.fetchEmailDetail(messageId: messageId)
         }
@@ -299,10 +297,9 @@ class EmailService: ObservableObject {
 
         if currentProvider == .gmail {
             // Gmail API 方式
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            return try await withGmailToken { accessToken in
+                try await self.imapGmailService.getUnreadCount(folder: folder.rawValue, accessToken: accessToken)
             }
-            return try await imapGmailService.getUnreadCount(folder: folder.rawValue, accessToken: accessToken)
         } else {
             return try await imapService.getUnreadCount(folder: folder)
         }
@@ -317,10 +314,9 @@ class EmailService: ObservableObject {
         }
 
         if currentProvider == .gmail {
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            try await withGmailToken { accessToken in
+                try await self.imapGmailService.modifyEmail(emailId: emailId, flags: [.seen], accessToken: accessToken)
             }
-            try await imapGmailService.modifyEmail(emailId: emailId, flags: [.seen], accessToken: accessToken)
         } else {
             try await imapService.markAsRead(emailId)
         }
@@ -333,10 +329,9 @@ class EmailService: ObservableObject {
         }
 
         if currentProvider == .gmail {
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            try await withGmailToken { accessToken in
+                try await self.imapGmailService.modifyEmail(emailId: emailId, flags: [], accessToken: accessToken)
             }
-            try await imapGmailService.modifyEmail(emailId: emailId, flags: [], accessToken: accessToken)
         } else {
             try await imapService.markAsUnread(emailId)
         }
@@ -349,10 +344,9 @@ class EmailService: ObservableObject {
         }
 
         if currentProvider == .gmail {
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            try await withGmailToken { accessToken in
+                try await self.imapGmailService.modifyEmail(emailId: emailId, flags: [.flagged], accessToken: accessToken)
             }
-            try await imapGmailService.modifyEmail(emailId: emailId, flags: [.flagged], accessToken: accessToken)
         } else {
             try await imapService.addStar(emailId)
         }
@@ -379,10 +373,9 @@ class EmailService: ObservableObject {
         }
 
         if currentProvider == .gmail {
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            try await withGmailToken { accessToken in
+                try await self.imapGmailService.moveEmail(emailId: emailId, toFolder: folder.rawValue, accessToken: accessToken)
             }
-            try await imapGmailService.moveEmail(emailId: emailId, toFolder: folder.rawValue, accessToken: accessToken)
         } else {
             try await imapService.moveEmail(emailId, toFolder: folder)
         }
@@ -396,10 +389,9 @@ class EmailService: ObservableObject {
 
         if currentProvider == .gmail {
             // Gmail API 移动到垃圾箱
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            try await withGmailToken { accessToken in
+                try await self.imapGmailService.moveEmail(emailId: emailId, toFolder: "TRASH", accessToken: accessToken)
             }
-            try await imapGmailService.moveEmail(emailId: emailId, toFolder: "TRASH", accessToken: accessToken)
         } else {
             try await imapService.deleteEmail(emailId)
         }
@@ -414,10 +406,9 @@ class EmailService: ObservableObject {
 
         if currentProvider == .gmail {
             // Gmail 使用 API 发送
-            guard let accessToken = await getAccessToken() else {
-                throw EmailServiceError.notAuthenticated
+            try await withGmailToken { accessToken in
+                try await self.imapGmailService.sendEmail(to: to, subject: subject, body: body, cc: cc, bcc: bcc, accessToken: accessToken)
             }
-            try await imapGmailService.sendEmail(to: to, subject: subject, body: body, cc: cc, accessToken: accessToken)
         } else {
             // SMTP 发送 - 先检查 SMTP 是否连接，如果没有则尝试重新连接
             if !smtpService.isConnected {
@@ -450,7 +441,7 @@ class EmailService: ObservableObject {
             }
 
             print("[EmailService] 开始发送邮件到 \(to)")
-            try await smtpService.sendSimpleEmail(to: to, subject: subject, body: body, cc: cc)
+            try await smtpService.sendSimpleEmail(to: to, subject: subject, body: body, cc: cc, bcc: bcc)
             print("[EmailService] 邮件发送成功")
         }
     }
@@ -462,6 +453,32 @@ class EmailService: ObservableObject {
             return gmailAuth.accessToken
         }
         return SecureStore.shared.string(for: .gmailAccessToken)
+    }
+
+    /// access token 过期（401）时用 refresh token 静默刷新一次，返回新 token
+    private func refreshAccessToken() async -> String? {
+        do {
+            try await gmailAuth.silentSignIn()
+            return gmailAuth.accessToken.isEmpty ? nil : gmailAuth.accessToken
+        } catch {
+            print("[EmailService] Gmail token 刷新失败: \(error)")
+            return nil
+        }
+    }
+
+    /// 执行 Gmail API 调用；401 时自动刷新 token 并重试一次
+    private func withGmailToken<T>(_ operation: (String) async throws -> T) async throws -> T {
+        guard let accessToken = await getAccessToken() else {
+            throw EmailServiceError.notAuthenticated
+        }
+        do {
+            return try await operation(accessToken)
+        } catch EmailServiceError.authenticationFailed {
+            guard let refreshed = await refreshAccessToken() else {
+                throw EmailServiceError.notAuthenticated
+            }
+            return try await operation(refreshed)
+        }
     }
 
     private func clearAccessToken() async {
@@ -514,7 +531,7 @@ class IMAPService {
         let listResponse = try JSONDecoder().decode(GmailListResponse.self, from: data)
 
         var emails: [Email] = []
-        for messageInfo in listResponse.messages {
+        for messageInfo in listResponse.messages ?? [] {
             if let email = try await fetchEmailDetail(messageId: messageInfo.messageId, accessToken: accessToken, folder: folder) {
                 emails.append(email)
             }
@@ -542,8 +559,14 @@ class IMAPService {
 
         let (data, response) = try await URLSession.shared.data(for: request)
 
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            return nil
+        }
+        if httpResponse.statusCode == 401 {
+            // 让 withGmailToken 捕获后刷新 token 重试
+            throw EmailServiceError.authenticationFailed
+        }
+        guard httpResponse.statusCode == 200 else {
             return nil
         }
 
@@ -596,8 +619,13 @@ class IMAPService {
 
         let (_, response) = try await URLSession.shared.data(for: request)
 
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw EmailServiceError.networkError
+        }
+        if httpResponse.statusCode == 401 {
+            throw EmailServiceError.authenticationFailed
+        }
+        guard httpResponse.statusCode == 200 else {
             throw EmailServiceError.networkError
         }
 
@@ -649,14 +677,19 @@ class IMAPService {
 
         let (_, response) = try await URLSession.shared.data(for: request)
 
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw EmailServiceError.networkError
+        }
+        if httpResponse.statusCode == 401 {
+            throw EmailServiceError.authenticationFailed
+        }
+        guard httpResponse.statusCode == 200 else {
             throw EmailServiceError.networkError
         }
     }
 
     /// 发送邮件
-    func sendEmail(to: String, subject: String, body: String, cc: String?, accessToken: String) async throws {
+    func sendEmail(to: String, subject: String, body: String, cc: String?, bcc: String? = nil, accessToken: String) async throws {
         guard let url = URL(string: "\(baseURL)/users/me/messages/send") else {
             throw EmailServiceError.invalidURL
         }
@@ -666,7 +699,7 @@ class IMAPService {
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let emailContent = buildRawEmail(to: to, subject: subject, body: body, cc: cc)
+        let emailContent = buildRawEmail(to: to, subject: subject, body: body, cc: cc, bcc: bcc)
         let base64Email = encodeBase64URL(emailContent)
 
         let emailBody: [String: Any] = ["raw": base64Email]
@@ -674,8 +707,13 @@ class IMAPService {
 
         let (_, response) = try await URLSession.shared.data(for: request)
 
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw EmailServiceError.sendFailed
+        }
+        if httpResponse.statusCode == 401 {
+            throw EmailServiceError.authenticationFailed
+        }
+        guard httpResponse.statusCode == 200 else {
             throw EmailServiceError.sendFailed
         }
     }
@@ -688,16 +726,30 @@ class IMAPService {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private func buildRawEmail(to: String, subject: String, body: String, cc: String?) -> String {
+    private func buildRawEmail(to: String, subject: String, body: String, cc: String?, bcc: String? = nil) -> String {
+        // 非 ASCII 主题需要 RFC 2047 编码，否则中文主题在对端显示乱码
+        let encodedSubject: String
+        if subject.unicodeScalars.contains(where: { $0.value > 127 }) {
+            encodedSubject = "=?UTF-8?B?\(Data(subject.utf8).base64EncodedString())?="
+        } else {
+            encodedSubject = subject
+        }
+
         var email = ""
         email += "To: \(to)\r\n"
-        if let cc = cc {
+        if let cc = cc, !cc.isEmpty {
             email += "Cc: \(cc)\r\n"
         }
-        email += "Subject: \(subject)\r\n"
+        // Gmail API 依据 Bcc 头投递密送收件人，投递后自动从对方收到的邮件里剥离
+        if let bcc = bcc, !bcc.isEmpty {
+            email += "Bcc: \(bcc)\r\n"
+        }
+        email += "Subject: \(encodedSubject)\r\n"
+        email += "MIME-Version: 1.0\r\n"
         email += "Content-Type: text/plain; charset=UTF-8\r\n"
+        email += "Content-Transfer-Encoding: base64\r\n"
         email += "\r\n"
-        email += body
+        email += Data(body.utf8).base64EncodedString()
         return email
     }
 
@@ -821,7 +873,8 @@ class IMAPService {
 // MARK: - Gmail API 响应模型
 
 struct GmailListResponse: Codable {
-    let messages: [GmailMessageInfo]
+    // Gmail API 在空文件夹时不返回 messages 字段，必须是可选
+    let messages: [GmailMessageInfo]?
     let resultSizeEstimate: Int?
 }
 
@@ -913,26 +966,3 @@ enum EmailServiceError: LocalizedError {
     }
 }
 
-// MARK: - GoogleSignIn 占位符
-
-class GIDSignIn {
-    static let sharedInstance = GIDSignIn()
-
-    func signOut() {
-        // 清除 Google 登录状态（如果使用）
-        // 由于 MailAI 主要支持 QQ、163 等邮箱，此处为占位实现
-        NSLog("[GIDSignIn] 登出 Google 账户")
-    }
-
-    func hasPreviousSignIn() -> Bool {
-        return false
-    }
-
-    func restorePreviousSignIn(completion: @escaping (Any?, Error?) -> Void) {
-        completion(nil, nil)
-    }
-
-    func handle(_ url: URL) -> Bool {
-        return false
-    }
-}
